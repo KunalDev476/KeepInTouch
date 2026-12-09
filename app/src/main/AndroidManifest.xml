@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- MainActivity is locked to portrait, which Play would otherwise treat as a hard requirement
+         for portrait-capable hardware and hide the app from devices without it. Optional keeps
+         the lock but doesn't restrict who can install. -->
+    <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
+
     <!-- Read the address book to find saved contacts and detect WhatsApp presence. -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
 

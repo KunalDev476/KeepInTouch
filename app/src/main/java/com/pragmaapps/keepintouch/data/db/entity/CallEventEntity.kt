@@ -1,10 +1,13 @@
 package com.pragmaapps.keepintouch.data.db.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.pragmaapps.keepintouch.domain.model.Direction
+import com.pragmaapps.keepintouch.domain.model.CallOutcome
 import com.pragmaapps.keepintouch.domain.model.MatchConfidence
+import com.pragmaapps.keepintouch.domain.model.ProcessingState
 
 @Entity(
     tableName = "call_events",
@@ -33,5 +36,12 @@ data class CallEventEntity(
     val avatarHash: String?,
     val matchedScheduleId: Long?,
     val matchConfidence: MatchConfidence?,
-    val rawJson: String
+    val rawJson: String,
+    // v8 -> v9: durable pipeline state. See ProcessingState and Migrations.MIGRATION_8_9.
+    @ColumnInfo(defaultValue = "'OBSERVED'") val processingState: ProcessingState = ProcessingState.OBSERVED,
+    @ColumnInfo(defaultValue = "0") val attemptCount: Int = 0,
+    val nextAttemptAt: Long? = null,
+    @ColumnInfo(defaultValue = "0") val stateUpdatedAt: Long = 0L,
+    val outcome: CallOutcome? = null,
+    @ColumnInfo(defaultValue = "''") val episodeId: String = ""
 )

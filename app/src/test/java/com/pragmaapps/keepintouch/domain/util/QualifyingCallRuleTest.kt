@@ -82,3 +82,32 @@ class QualifyingCallRuleTest {
         assertTrue(QualifyingCallRule.isQualified(signals(isVideo = false)))
     }
 }
+
+class DisqualificationReasonTest {
+    private fun s(connected: Boolean = true, d: com.pragmaapps.keepintouch.domain.model.Direction = com.pragmaapps.keepintouch.domain.model.Direction.OUTGOING,
+              group: Boolean = false, video: Boolean = false, ms: Long? = 30_000) =
+        QualifyingCallRule.Signals(connected, d, group, video, ms)
+
+    private fun why(signals: QualifyingCallRule.Signals, settings: DetectionSettings = DetectionSettings()) = QualifyingCallRule.disqualification(signals, settings)
+
+    @org.junit.Test fun `qualifying call has no reason`() = org.junit.Assert.assertNull(why(s()))
+    @org.junit.Test fun `not connected`() = org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.NOT_CONNECTED, why(s(connected = false)))
+    @org.junit.Test fun `video or group`() {
+        org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.VIDEO_OR_GROUP_CALL, why(s(video = true)))
+        org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.VIDEO_OR_GROUP_CALL, why(s(group = true)))
+    }
+    @org.junit.Test fun `unknown direction`() = org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.DIRECTION_UNKNOWN, why(s(d = com.pragmaapps.keepintouch.domain.model.Direction.UNKNOWN)))
+    @org.junit.Test fun `direction switched off`() {
+        org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.DIRECTION_DISABLED, why(s(d = com.pragmaapps.keepintouch.domain.model.Direction.INCOMING), DetectionSettings(countIncoming = false)))
+        org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.DIRECTION_DISABLED, why(s(), DetectionSettings(countOutgoing = false)))
+    }
+    @org.junit.Test fun `too short or unknown duration`() {
+        org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.BELOW_THRESHOLD, why(s(ms = 5_000)))
+        org.junit.Assert.assertEquals(com.pragmaapps.keepintouch.domain.model.CallOutcome.BELOW_THRESHOLD, why(s(ms = null)))
+    }
+    @org.junit.Test fun `isQualified agrees with disqualification`() {
+        listOf(s(), s(connected = false), s(ms = 1), s(video = true)).forEach {
+            org.junit.Assert.assertEquals(why(it) == null, QualifyingCallRule.isQualified(it))
+        }
+    }
+}

@@ -9,6 +9,7 @@ interface ScheduleCompletionRepository {
     fun observeForSchedule(scheduleId: Long): Flow<List<ScheduleCompletion>>
     fun observeForSchedules(scheduleIds: List<Long>): Flow<List<ScheduleCompletion>>
 
+    /** Returns the new completion id, or -1 if this call event already has a completion (nothing is written). */
     suspend fun record(
         scheduleId: Long,
         dueDate: Long,
@@ -17,4 +18,6 @@ interface ScheduleCompletionRepository {
         matchConfidence: MatchConfidence,
         matchMethod: String
     ): Long
+
+    suspend fun countForCallEvent(callEventId: Long): Int
 }

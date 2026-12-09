@@ -1,5 +1,8 @@
 package com.pragmaapps.keepintouch.data.logging
 
+import com.pragmaapps.keepintouch.data.diagnostics.Anomaly
+import com.pragmaapps.keepintouch.data.diagnostics.AnomalyReason
+import com.pragmaapps.keepintouch.data.diagnostics.ProcessingStage
 import com.pragmaapps.keepintouch.domain.model.Recurrence
 
 /**
@@ -88,3 +91,55 @@ class ContactLookupFailed(cause: Throwable) : AppFailure("A contact's current ke
 class ContactRenameFailed(cause: Throwable? = null) : AppFailure("A contact could not be renamed", cause)
 class ContactsObserverFailed(stage: String, cause: Throwable) :
     AppFailure("Watching for contact changes failed", cause, mapOf("stage" to stage))
+
+/**
+ * A call-detection anomaly (see Anomaly). One class per kind, because Crashlytics groups reports
+ * by exception type and top stack frame - a shared class would merge unrelated anomalies.
+ */
+sealed class CallAnomaly(
+    description: String,
+    stage: ProcessingStage,
+    reason: AnomalyReason,
+    correlationId: String,
+    suppressed: Int,
+    cause: Throwable?
+) : AppFailure(
+    description,
+    cause,
+    mapOf(
+        "stage" to stage.name.lowercase(),
+        "reason" to reason.name.lowercase(),
+        "correlation_id" to correlationId,
+        "suppressed_since_last" to suppressed.toString()
+    )
+) {
+    companion object {
+        fun of(kind: Anomaly, reason: AnomalyReason, stage: ProcessingStage, corr: String, suppressed: Int, cause: Throwable?): CallAnomaly = when (kind) {
+            Anomaly.NO_EVENT_PERSISTED -> AnomalyNoEventPersisted(stage, reason, corr, suppressed, cause)
+            Anomaly.EPISODE_OPEN_TOO_LONG -> AnomalyEpisodeOpenTooLong(stage, reason, corr, suppressed, cause)
+            Anomaly.TRACKER_UNREGISTERED_DURING_CALL -> AnomalyTrackerUnregisteredDuringCall(stage, reason, corr, suppressed, cause)
+            Anomaly.LISTENER_SILENT_DURING_CALL -> AnomalyListenerSilentDuringCall(stage, reason, corr, suppressed, cause)
+            Anomaly.QUALIFIED_NOT_COMPLETED -> AnomalyQualifiedNotCompleted(stage, reason, corr, suppressed, cause)
+            Anomaly.STUCK_IN_PROGRESS -> AnomalyStuckInProgress(stage, reason, corr, suppressed, cause)
+            Anomaly.SESSION_HANDOFF_FAILED -> AnomalySessionHandoffFailed(stage, reason, corr, suppressed, cause)
+            Anomaly.STAGE_EXCEPTION -> AnomalyStageException(stage, reason, corr, suppressed, cause)
+        }
+    }
+}
+
+class AnomalyNoEventPersisted(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("A qualified call was seen but no call event was saved", s, r, c, n, t)
+class AnomalyEpisodeOpenTooLong(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("A call episode stayed open far longer than a call", s, r, c, n, t)
+class AnomalyTrackerUnregisteredDuringCall(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("Call tracking was unregistered while a call was active", s, r, c, n, t)
+class AnomalyListenerSilentDuringCall(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("The notification listener was connected but saw no call notification during a call", s, r, c, n, t)
+class AnomalyQualifiedNotCompleted(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("A qualified, matched call did not complete its schedule", s, r, c, n, t)
+class AnomalyStuckInProgress(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("A call event stayed in progress", s, r, c, n, t)
+class AnomalySessionHandoffFailed(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("A finished call session could not be handed to the processor", s, r, c, n, t)
+class AnomalyStageException(s: ProcessingStage, r: AnomalyReason, c: String, n: Int, t: Throwable?) :
+    CallAnomaly("A call-detection stage threw an exception", s, r, c, n, t)

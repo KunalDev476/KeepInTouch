@@ -43,4 +43,6 @@ class ScheduleCompletionRepositoryImpl @Inject constructor(
             matchMethod = matchMethod
         )
     )
+
+    override suspend fun countForCallEvent(callEventId: Long): Int = dao.countForCallEvent(callEventId)
 }

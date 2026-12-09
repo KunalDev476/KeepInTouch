@@ -39,5 +39,17 @@ data class CallEvent(
     val avatarHash: String?,
     val matchedScheduleId: Long?,
     val matchConfidence: MatchConfidence?,
-    val rawJson: String
+    val rawJson: String,
+    /** Pipeline stage; see [ProcessingState]. */
+    val processingState: ProcessingState = ProcessingState.OBSERVED,
+    /** Downstream attempts made so far (bounded - see CallEventRecovery). */
+    val attemptCount: Int = 0,
+    /** When a [ProcessingState.RETRY_REQUIRED] event may next be retried. */
+    val nextAttemptAt: Long? = null,
+    /** When [processingState] last changed - how a stuck IN_PROGRESS is told from a fresh one. */
+    val stateUpdatedAt: Long = 0L,
+    /** Why this call did or didn't complete a schedule, once that's known. */
+    val outcome: CallOutcome? = null,
+    /** Random id for the diagnostic journal and crash reports - never derived from the call. */
+    val episodeId: String = ""
 )

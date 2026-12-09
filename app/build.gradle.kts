@@ -7,6 +7,15 @@ plugins {
     alias(libs.plugins.firebase.crashlytics)
 }
 
+// ---------------------------------------------------------------------------------------------
+// DEBUG TOOLS SWITCH - the only place to change it.
+//   true  = Settings -> "Debugging" (diagnostic export, Firebase test cases, scenarios) is built in.
+//   false = RELEASE: the flag becomes a compile-time constant, so every debug screen, route and
+//           string is removed from the APK by R8. SET THIS TO false BEFORE SHIPPING.
+// It is independent of Android Studio's debug/release build variant.
+// ---------------------------------------------------------------------------------------------
+val enableDebugTools = false
+
 android {
     namespace = "com.pragmaapps.keepintouch"
     compileSdk {
@@ -19,10 +28,12 @@ android {
         applicationId = "com.pragmaapps.keepintouch"
         minSdk = 34
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.4.0"
+        versionCode = 12
+        versionName = "1.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField("boolean", "DEBUG_TOOLS", enableDebugTools.toString())
     }
 
     buildTypes {
@@ -55,11 +66,17 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+    testOptions {
+        // android.util.Log and similar framework calls inside code under test return defaults
+        // instead of throwing "not mocked"; nothing here fakes behavior the tests assert on.
+        unitTests.isReturnDefaultValues = true
     }
     sourceSets {
         getByName("androidTest") {

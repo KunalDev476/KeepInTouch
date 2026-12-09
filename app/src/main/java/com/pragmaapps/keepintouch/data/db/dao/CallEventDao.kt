@@ -7,6 +7,7 @@ import androidx.room.Query
 import androidx.room.Update
 import com.pragmaapps.keepintouch.data.db.entity.CallEventEntity
 import com.pragmaapps.keepintouch.domain.model.Direction
+import com.pragmaapps.keepintouch.domain.model.ProcessingState
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -24,6 +25,13 @@ interface CallEventDao {
 
     @Query("SELECT * FROM call_events WHERE postTime BETWEEN :fromMs AND :toMs ORDER BY postTime ASC")
     suspend fun findPostedBetween(fromMs: Long, toMs: Long): List<CallEventEntity>
+
+    /** Episodes still waiting for their end (no end time yet). */
+    @Query("SELECT * FROM call_events WHERE endTime IS NULL ORDER BY postTime ASC")
+    suspend fun findOpenEpisodes(): List<CallEventEntity>
+
+    @Query("SELECT * FROM call_events WHERE processingState IN (:states) ORDER BY postTime ASC")
+    suspend fun findByProcessingStates(states: List<ProcessingState>): List<CallEventEntity>
 
     @Query("SELECT * FROM call_events WHERE id = :id LIMIT 1")
     suspend fun findById(id: Long): CallEventEntity?

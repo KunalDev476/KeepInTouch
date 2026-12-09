@@ -8,6 +8,8 @@ import com.pragmaapps.keepintouch.data.logging.AppLogger
 import com.pragmaapps.keepintouch.data.logging.CallScreeningFailed
 import com.pragmaapps.keepintouch.data.logging.CrashReporter
 import com.pragmaapps.keepintouch.data.notification.PhoneCallStateTracker
+import com.pragmaapps.keepintouch.data.notification.TrackerOwner
+import com.pragmaapps.keepintouch.data.notification.TrackerReason
 import com.pragmaapps.keepintouch.data.notification.ScreenedCall
 import com.pragmaapps.keepintouch.data.notification.ScreenedCallStore
 import com.pragmaapps.keepintouch.domain.model.Direction
@@ -26,8 +28,8 @@ private const val TAG = "CallScreeningBackup"
  * [ScreenedCallStore] for CallEpisodeProcessor to use when the call ends.
  *
  * It never blocks, silences, rejects or hides a call: the response is always "allow", and it's
- * sent even if recording fails. Timing still comes from PhoneCallStateTracker, which is registered
- * here too in case nothing else (the notification listener, the app's UI) has registered it yet.
+ * sent even if recording fails. Timing still comes from PhoneCallStateTracker, which the application
+ * owns; this only makes sure it exists (idempotent) and never unregisters it.
  */
 @AndroidEntryPoint
 class CallScreeningBackupService : CallScreeningService() {
@@ -50,7 +52,7 @@ class CallScreeningBackupService : CallScreeningService() {
             } else {
                 AppLogger.d(TAG, "Screened $direction call with no usable number (private/short code)")
             }
-            phoneCallStateTracker.register()
+            phoneCallStateTracker.ensureRegistered(TrackerOwner.SCREENING, TrackerReason.SCREENED_CALL)
         } catch (t: Throwable) {
             AppLogger.e(TAG, "Failed to record screened call - the call itself is unaffected", t)
             CrashReporter.report(CallScreeningFailed(t))

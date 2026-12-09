@@ -55,6 +55,7 @@ enum class Breadcrumb(val key: String) {
     // Notification listener
     LISTENER_CONNECTED("listener_connected"),
     LISTENER_DISCONNECTED("listener_disconnected"),
+    LISTENER_REBIND("listener_rebind"),
 
     // Call detection
     CALL_NOTIFICATION_SEEN("call_notification_seen"),
@@ -76,6 +77,9 @@ enum class Breadcrumb(val key: String) {
     DIGEST_FIRED("digest_fired"),
     BOOT_RESCHEDULE("boot_reschedule"),
     EXACT_ALARM_PERMISSION_CHANGED("exact_alarm_permission_changed"),
+
+    // Structured diagnostics (see data/diagnostics/Diag)
+    DIAG("diag"),
 
     // Post-call prompt
     POST_CALL_PROMPT_SHOWN("post_call_prompt_shown"),

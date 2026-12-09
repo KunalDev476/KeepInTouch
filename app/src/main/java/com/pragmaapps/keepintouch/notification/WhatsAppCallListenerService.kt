@@ -1,28 +1,34 @@
 package com.pragmaapps.keepintouch.notification
 
-import com.pragmaapps.keepintouch.data.logging.CallSourceKind
-import com.pragmaapps.keepintouch.data.logging.Breadcrumbs
-import com.pragmaapps.keepintouch.data.logging.Breadcrumb
 import android.app.Notification
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import android.telecom.TelecomManager
+import com.pragmaapps.keepintouch.data.diagnostics.CallDetectionState
+import com.pragmaapps.keepintouch.data.diagnostics.Diag
+import com.pragmaapps.keepintouch.data.diagnostics.DiagEvent
+import com.pragmaapps.keepintouch.data.diagnostics.DiagStage
 import com.pragmaapps.keepintouch.data.logging.AppLogger
+import com.pragmaapps.keepintouch.data.logging.Breadcrumb
+import com.pragmaapps.keepintouch.data.logging.Breadcrumbs
+import com.pragmaapps.keepintouch.data.logging.CallSourceKind
 import com.pragmaapps.keepintouch.data.logging.CrashReporter
-import com.pragmaapps.keepintouch.data.logging.DialerLookupFailed
 import com.pragmaapps.keepintouch.data.logging.ListenerLost
+import com.pragmaapps.keepintouch.data.notification.CallEventQueue
+import com.pragmaapps.keepintouch.data.notification.ContactsChangeObserver
+import com.pragmaapps.keepintouch.data.notification.DialerPackageResolver
+import com.pragmaapps.keepintouch.data.notification.FilterReason
+import com.pragmaapps.keepintouch.data.notification.NotificationFilter
+import com.pragmaapps.keepintouch.data.notification.NotificationShape
+import com.pragmaapps.keepintouch.data.notification.PackageClass
+import com.pragmaapps.keepintouch.data.notification.PhoneCallStateTracker
+import com.pragmaapps.keepintouch.data.notification.QueuedEvent
+import com.pragmaapps.keepintouch.data.notification.TrackerOwner
+import com.pragmaapps.keepintouch.data.notification.TrackerReason
 import com.pragmaapps.keepintouch.data.permissions.AppPermission
 import com.pragmaapps.keepintouch.data.permissions.AppPermissions
-import com.pragmaapps.keepintouch.data.permissions.OptionalPermission
-import com.pragmaapps.keepintouch.data.notification.CallEpisodeProcessor
-import com.pragmaapps.keepintouch.data.notification.ContactsChangeObserver
-import com.pragmaapps.keepintouch.data.notification.PhoneCallStateTracker
 import dagger.hilt.android.AndroidEntryPoint
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 
 private const val TAG = "WACallListener"
@@ -53,16 +59,21 @@ fun isCellularDialerPackage(packageName: String): Boolean =
 /**
  * Detects both WhatsApp and regular cellular calls from call notifications - there is no call log
  * access. Android delivers every app's notifications to a connected NotificationListenerService,
- * so [isCallNotification] is what keeps this narrow: only call-shaped notifications are ever
- * processed, everything else (message notifications, missed-call notifications, this app's own)
- * is ignored without being read.
+ * so the filter ([NotificationFilter]) is what keeps this narrow: only call-shaped notifications
+ * are ever processed, everything else (message notifications, missed-call notifications, this
+ * app's own) is ignored without being read.
+ *
+ * This service is deliberately thin. Each callback is classified, journaled (so it is knowable
+ * afterwards whether Android delivered it and whether the filter rejected it), and handed to the
+ * application-owned [CallEventQueue] with its arrival time. Nothing slow runs in the callback, and
+ * nothing here owns call-state tracking: [PhoneCallStateTracker] belongs to the application, so
+ * this service being disconnected or destroyed by Android can never stop it.
  *
  * On some OEMs the dialer posts nothing while its full-screen call screen is in the foreground
  * (confirmed on a real device: ColorOS's com.android.incallui removes the ringing notification at
  * answer and posts no ongoing-call notification until the call screen is backgrounded). A dialer
- * call's timing therefore also comes from [PhoneCallStateTracker] when READ_PHONE_STATE is granted
- * - its ended sessions are forwarded to [CallEpisodeProcessor.onCallSessionEnded] by KeepInTouchApplication. An
- * outgoing call that never posts any notification still can't be named, only timed.
+ * call's timing therefore also comes from [PhoneCallStateTracker] when READ_PHONE_STATE is granted.
+ * An outgoing call that never posts any notification still can't be named, only timed.
  *
  * The class keeps its original name on purpose: the user's notification access grant is tied to
  * this component name, so renaming it would silently revoke access on update.
@@ -70,130 +81,160 @@ fun isCellularDialerPackage(packageName: String): Boolean =
 @AndroidEntryPoint
 class WhatsAppCallListenerService : NotificationListenerService() {
 
-    @Inject lateinit var processor: CallEpisodeProcessor
+    @Inject lateinit var callEventQueue: CallEventQueue
     @Inject lateinit var contactsChangeObserver: ContactsChangeObserver
     @Inject lateinit var phoneCallStateTracker: PhoneCallStateTracker
 
-    private lateinit var scope: CoroutineScope
-
-    override fun onCreate() {
-        super.onCreate()
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    }
+    private val otherRejected = AtomicInteger()
 
     override fun onListenerConnected() {
         super.onListenerConnected()
         isConnected = true
-        resolvedDialerPackage = resolveDefaultDialerPackage()
-        AppLogger.i(TAG, "Notification listener connected; default dialer package=$resolvedDialerPackage")
+        DialerPackageResolver.refresh(this, DialerPackageResolver.Why.LISTENER_CONNECTED)
+        AppLogger.i(TAG, "Notification listener connected; default dialer resolved=${resolvedDialerPackage != null}")
+        Diag.log(DiagStage.LISTENER, DiagEvent.LISTENER_CONNECTED, Diag.NO_CORRELATION, "dialer_resolved" to (resolvedDialerPackage != null))
         Breadcrumbs.log(Breadcrumb.LISTENER_CONNECTED, "dialer_resolved" to (resolvedDialerPackage != null))
         contactsChangeObserver.register()
-        phoneCallStateTracker.register()
+        // Only makes sure tracking exists (idempotent) - the application owns it.
+        phoneCallStateTracker.ensureRegistered(TrackerOwner.LISTENER, TrackerReason.LISTENER_CONNECTED)
+        // Any removal callback missed while we were away shows up as an open episode whose notification is gone.
+        val activeKeys = try {
+            activeNotifications?.map { it.key }?.toSet()
+        } catch (t: Throwable) {
+            AppLogger.e(TAG, "Could not read active notifications", t)
+            null
+        }
+        callEventQueue.offer(QueuedEvent.Reconcile(activeKeys, System.currentTimeMillis(), SystemClock.elapsedRealtime()))
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         isConnected = false
+        val granted = AppPermissions.isGranted(this, AppPermission.NOTIFICATION_ACCESS)
         AppLogger.i(TAG, "Notification listener disconnected")
-        Breadcrumbs.log(
-            Breadcrumb.LISTENER_DISCONNECTED,
-            "access_granted" to AppPermissions.isGranted(this, AppPermission.NOTIFICATION_ACCESS)
-        )
+        flushTally()
+        Diag.log(DiagStage.LISTENER, DiagEvent.LISTENER_DISCONNECTED, Diag.NO_CORRELATION, "access_granted" to granted)
+        Breadcrumbs.log(Breadcrumb.LISTENER_DISCONNECTED, "access_granted" to granted)
         // Access is still on, so Android or the phone's battery manager dropped us: call detection
         // is off with nothing telling the user. Revoking access disconnects too, but isn't a failure.
-        if (AppPermissions.isGranted(this, AppPermission.NOTIFICATION_ACCESS)) CrashReporter.report(ListenerLost())
+        if (granted) CrashReporter.report(ListenerLost())
         contactsChangeObserver.unregister()
-        unregisterCallStateUnlessScreening()
+        // Deliberately NOT touching the call-state tracker: READ_PHONE_STATE is independent of
+        // notification access, and an active call's session must survive this.
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        if (!isCallNotification(sbn)) return
-        AppLogger.d(TAG, "Call-shaped notification posted from ${sbn.packageName} (key=${sbn.key})")
-        Breadcrumbs.log(
-            Breadcrumb.CALL_NOTIFICATION_SEEN,
-            "source" to CallSourceKind.of(sbn.packageName, isCellularDialerPackage(sbn.packageName))
-        )
-        scope.launch { processor.onPosted(sbn) }
+        handleCallback(sbn, posted = true)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
-        // Not gated on isCallNotification() for WhatsApp/dialer packages - if an episode was
-        // tracked for this key on post, it must still be finalized even if some fields look
-        // different on removal. CallEpisodeProcessor.onRemoved() is a no-op for any key it never
-        // saw a matching onPosted() for. Any other package only gets through if the removed
-        // notification itself is call-shaped, so unrelated apps' removals never reach the processor.
-        if (sbn.packageName !in WHATSAPP_PACKAGES && !isCellularDialerPackage(sbn.packageName) && !isCallNotification(sbn)) return
-        Breadcrumbs.log(
-            Breadcrumb.CALL_NOTIFICATION_REMOVED,
-            "source" to CallSourceKind.of(sbn.packageName, isCellularDialerPackage(sbn.packageName))
+        handleCallback(sbn, posted = false)
+    }
+
+    /**
+     * Posted: accepted when the notification is call-shaped (see [NotificationFilter.classify]).
+     *
+     * Removed: not gated on call-shape for WhatsApp/dialer packages - if an episode was tracked
+     * for this key on post, it must still be finalized even if some fields look different on
+     * removal. CallEpisodeProcessor treats a removal as a no-op for any key it never saw posted.
+     * Any other package only gets through if the removed notification itself is call-shaped, so
+     * unrelated apps' removals never reach the processor.
+     */
+    private fun handleCallback(sbn: StatusBarNotification, posted: Boolean) {
+        val receivedAtMs = System.currentTimeMillis()
+        val receivedAtElapsed = SystemClock.elapsedRealtime()
+        CallDetectionState.lastNotificationCallbackAtMs = receivedAtMs
+        try {
+            DialerPackageResolver.refreshIfStale(this)
+            val packageClass = classifyPackage(sbn.packageName)
+            val shape = shapeOf(sbn, packageClass)
+            val reason = NotificationFilter.classify(shape)
+            val relevantPackage = packageClass == PackageClass.WHATSAPP || packageClass == PackageClass.KNOWN_DIALER || packageClass == PackageClass.DEFAULT_DIALER
+            val dialerPackage = packageClass == PackageClass.KNOWN_DIALER || packageClass == PackageClass.DEFAULT_DIALER
+            val accepted = reason.accepted || (!posted && relevantPackage)
+            if (dialerPackage || accepted) CallDetectionState.lastRelevantCallbackAtMs = receivedAtMs
+
+            // Individually journaled: everything accepted, and every dialer callback (including its
+            // rejections - that is the evidence needed when a dialer's notification is filtered out).
+            // WhatsApp's and other apps' ordinary rejected notifications (every chat message) are
+            // only counted, so they can't push real call events out of the bounded journal.
+            if (dialerPackage || accepted) {
+                journalCallback(posted, packageClass, reason, accepted, shape)
+            } else if (otherRejected.incrementAndGet() % TALLY_EVERY == 0) {
+                flushTally()
+            }
+            if (!accepted) return
+
+            val source = CallSourceKind.of(sbn.packageName, isCellularDialerPackage(sbn.packageName))
+            Breadcrumbs.log(if (posted) Breadcrumb.CALL_NOTIFICATION_SEEN else Breadcrumb.CALL_NOTIFICATION_REMOVED, "source" to source)
+            val event = if (posted) QueuedEvent.Posted(sbn, receivedAtMs, receivedAtElapsed)
+            else QueuedEvent.Removed(sbn, receivedAtMs, receivedAtElapsed)
+            callEventQueue.offer(event)
+        } catch (t: Throwable) {
+            // A bad notification must never take the listener down.
+            AppLogger.e(TAG, "Failed to handle a notification callback", t)
+        }
+    }
+
+    private fun classifyPackage(packageName: String): PackageClass = NotificationFilter.packageClass(
+        packageName, this.packageName,
+        isWhatsApp = packageName in WHATSAPP_PACKAGES,
+        isKnownDialer = packageName in KNOWN_DIALER_PACKAGES,
+        isDefaultDialer = packageName == resolvedDialerPackage
+    )
+
+    private fun shapeOf(sbn: StatusBarNotification, packageClass: PackageClass): NotificationShape {
+        val notification = sbn.notification
+        return NotificationShape(
+            isOwnApp = packageClass == PackageClass.OWN,
+            hasNotification = notification != null,
+            isMissedCallCategory = notification?.category == Notification.CATEGORY_MISSED_CALL,
+            hasCallCategory = notification?.category == Notification.CATEGORY_CALL,
+            hasCallTypeExtra = notification?.extras?.containsKey(Notification.EXTRA_CALL_TYPE) == true,
+            isDialerPackage = isCellularDialerPackage(sbn.packageName),
+            showsChronometer = notification?.extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true,
+            hasFullScreenIntent = notification?.fullScreenIntent != null
         )
-        scope.launch { processor.onRemoved(sbn) }
     }
 
-    /**
-     * The call-screening backup times its calls with the call state too, so tracking stays on
-     * while this app holds that role even if the listener goes away.
-     */
-    private fun unregisterCallStateUnlessScreening() {
-        if (!AppPermissions.isGranted(this, OptionalPermission.CALL_SCREENING)) phoneCallStateTracker.unregister()
+    private fun journalCallback(posted: Boolean, packageClass: PackageClass, reason: FilterReason, accepted: Boolean, shape: NotificationShape) {
+        Diag.log(
+            DiagStage.FILTER, if (posted) DiagEvent.CALLBACK_POSTED else DiagEvent.CALLBACK_REMOVED, Diag.NO_CORRELATION,
+            "pkg" to packageClass
+        )
+        Diag.log(
+            DiagStage.FILTER, if (accepted) DiagEvent.FILTER_ACCEPTED else DiagEvent.FILTER_REJECTED, Diag.NO_CORRELATION,
+            "reason" to reason, "pkg" to packageClass, "posted" to posted,
+            "category_call" to shape.hasCallCategory, "call_type_extra" to shape.hasCallTypeExtra,
+            "chronometer" to shape.showsChronometer, "full_screen" to shape.hasFullScreenIntent
+        )
     }
 
-    /**
-     * TelecomManager.getDefaultDialerPackage() is a plain public query (which app currently
-     * handles calls) - it needs no dangerous permission. Wrapped defensively anyway: this is a
-     * new, unverified path and must never take the listener down if a given OEM's TelecomManager
-     * implementation misbehaves.
-     */
-    private fun resolveDefaultDialerPackage(): String? = try {
-        (getSystemService(TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
-    } catch (t: Throwable) {
-        AppLogger.e(TAG, "Could not resolve default dialer package", t)
-        CrashReporter.report(DialerLookupFailed(t))
-        null
-    }
-
-    /**
-     * Any package: category=="call" (the documented CallStyle signal) or the android.callType
-     * extra - unverified whether every source reliably sets the category, so both are accepted.
-     *
-     * Dialer packages only ([isCellularDialerPackage]): also a running call timer (showChronometer) or a
-     * full-screen intent. Some in-call UIs (confirmed on a real device: com.android.incallui) never
-     * set android.callType, and Android's own InCallService sample notification sets neither the
-     * category nor CallStyle - but it does use a full-screen intent for ringing, and a connected
-     * call shows a chronometer. Kept to dialer packages so an arbitrary app's timer notification
-     * (a stopwatch, a recording) can never be mistaken for a call.
-     *
-     * Missed-call notifications are never a call in progress, and this app's own notifications are
-     * never a call at all - both are excluded up front.
-     */
-    private fun isCallNotification(sbn: StatusBarNotification): Boolean {
-        if (sbn.packageName == packageName) return false
-        val notification = sbn.notification ?: return false
-        if (notification.category == Notification.CATEGORY_MISSED_CALL) return false
-        val hasCallCategory = notification.category == Notification.CATEGORY_CALL
-        val hasCallTypeExtra = notification.extras?.containsKey(Notification.EXTRA_CALL_TYPE) == true
-        if (hasCallCategory || hasCallTypeExtra) return true
-        if (!isCellularDialerPackage(sbn.packageName)) return false
-        val showsChronometer = notification.extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true
-        return showsChronometer || notification.fullScreenIntent != null
+    /** Callbacks from unrelated apps are only counted, so they can't push real call events out of the journal. */
+    private fun flushTally() {
+        val n = otherRejected.getAndSet(0)
+        if (n > 0) Diag.log(DiagStage.FILTER, DiagEvent.FILTER_TALLY, Diag.NO_CORRELATION, "other_rejected" to n)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        flushTally()
         contactsChangeObserver.unregister()
-        unregisterCallStateUnlessScreening()
-        scope.cancel()
+        isConnected = false
+        Diag.log(DiagStage.LISTENER, DiagEvent.LISTENER_DESTROYED)
+        // No scope to cancel and no tracker to unregister: queued work is owned by the application.
     }
 
     companion object {
+        private const val TALLY_EVERY = 100
+
         /** Cheap in-process signal for crash reports; the authoritative grant-state check is NotificationManagerCompat.getEnabledListenerPackages(). */
         @Volatile
         var isConnected: Boolean = false
             private set
 
-        /** The package name resolved as the device's default dialer - null until the listener has connected at least once, or if resolution failed. */
-        @Volatile
-        var resolvedDialerPackage: String? = null
-            private set
+        /** The package name resolved as the device's default dialer - null until resolved at least once, or if resolution failed. */
+        val resolvedDialerPackage: String?
+            get() = DialerPackageResolver.current
     }
 }

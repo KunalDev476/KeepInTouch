@@ -46,6 +46,10 @@ import com.pragmaapps.keepintouch.data.db.entity.ScheduleEntity
  *
  * v7 -> v8: drops log_entries - the in-app App Logs screen is gone, errors go to Crashlytics. See
  * [com.pragmaapps.keepintouch.data.db.Migrations.MIGRATION_7_8].
+ *
+ * v8 -> v9: durable call-event pipeline state (processingState, attemptCount, nextAttemptAt,
+ * stateUpdatedAt, outcome, episodeId) and a unique index on schedule_completions.callEventId. See
+ * [com.pragmaapps.keepintouch.data.db.Migrations.MIGRATION_8_9].
  */
 @Database(
     entities = [
@@ -56,7 +60,7 @@ import com.pragmaapps.keepintouch.data.db.entity.ScheduleEntity
         PendingMatchEntity::class,
         DigestReminderTimeEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = true
 )
 @TypeConverters(Converters::class)

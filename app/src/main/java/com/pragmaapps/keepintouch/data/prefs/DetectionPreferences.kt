@@ -10,6 +10,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** Read side of the detection settings, so domain code (and its tests) needn't depend on SharedPreferences. */
+interface DetectionSettingsSource {
+    val settings: StateFlow<DetectionSettings>
+}
+
 private const val PREFS_NAME = "detection_preferences"
 private const val KEY_MIN_DURATION_MS = "min_duration_ms"
 private const val KEY_COUNT_INCOMING = "count_incoming"
@@ -22,11 +27,11 @@ private const val KEY_COUNT_OUTGOING = "count_outgoing"
 @Singleton
 class DetectionPreferences @Inject constructor(
     @ApplicationContext context: Context
-) {
+) : DetectionSettingsSource {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _settings = MutableStateFlow(readFromDisk())
-    val settings: StateFlow<DetectionSettings> = _settings.asStateFlow()
+    override val settings: StateFlow<DetectionSettings> = _settings.asStateFlow()
 
     private fun readFromDisk() = DetectionSettings(
         minDurationMs = prefs.getLong(KEY_MIN_DURATION_MS, QualifyingCallRule.DEFAULT_MIN_DURATION_MS),

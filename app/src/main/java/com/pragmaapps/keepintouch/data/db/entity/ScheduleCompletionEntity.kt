@@ -5,9 +5,14 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.pragmaapps.keepintouch.domain.model.MatchConfidence
 
+/**
+ * callEventId is unique: one detected call can complete a schedule at most once, however many times
+ * its event is delivered or retried. Manual completions have a null callEventId, and SQLite
+ * treats NULLs as distinct in a unique index, so any number of those are fine.
+ */
 @Entity(
     tableName = "schedule_completions",
-    indices = [Index(value = ["scheduleId"]), Index(value = ["callEventId"])]
+    indices = [Index(value = ["scheduleId"]), Index(value = ["callEventId"], unique = true)]
 )
 data class ScheduleCompletionEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,

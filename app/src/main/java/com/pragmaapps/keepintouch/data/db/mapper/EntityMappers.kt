@@ -112,7 +112,13 @@ fun CallEventEntity.toDomain() = CallEvent(
     avatarHash = avatarHash,
     matchedScheduleId = matchedScheduleId,
     matchConfidence = matchConfidence,
-    rawJson = rawJson
+    rawJson = rawJson,
+    processingState = processingState,
+    attemptCount = attemptCount,
+    nextAttemptAt = nextAttemptAt,
+    stateUpdatedAt = stateUpdatedAt,
+    outcome = outcome,
+    episodeId = episodeId
 )
 
 fun CallEvent.toEntity() = CallEventEntity(
@@ -134,7 +140,13 @@ fun CallEvent.toEntity() = CallEventEntity(
     avatarHash = avatarHash,
     matchedScheduleId = matchedScheduleId,
     matchConfidence = matchConfidence,
-    rawJson = rawJson
+    rawJson = rawJson,
+    processingState = processingState,
+    attemptCount = attemptCount,
+    nextAttemptAt = nextAttemptAt,
+    stateUpdatedAt = stateUpdatedAt,
+    outcome = outcome,
+    episodeId = episodeId
 )
 
 fun PendingMatchEntity.toDomain() = PendingMatch(

@@ -1,5 +1,9 @@
 package com.pragmaapps.keepintouch.data.logging
 
+import com.pragmaapps.keepintouch.data.diagnostics.CallDetectionState
+import com.pragmaapps.keepintouch.data.diagnostics.Diag
+import com.pragmaapps.keepintouch.data.diagnostics.DeviceInfo
+import com.pragmaapps.keepintouch.data.diagnostics.FailureRateLimiter
 import com.pragmaapps.keepintouch.data.permissions.DeviceVendor
 import android.app.usage.UsageStatsManager
 import android.content.Context
@@ -12,22 +16,24 @@ import com.pragmaapps.keepintouch.data.permissions.AppPermission
 import com.pragmaapps.keepintouch.data.permissions.AppPermissions
 import com.pragmaapps.keepintouch.data.permissions.OptionalPermission
 import com.pragmaapps.keepintouch.notification.WhatsAppCallListenerService
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Sends an [AppFailure] to Crashlytics. Crashlytics adds the device model, manufacturer and Android
- * version itself; this adds the state of the phone, which is usually what explains a failure.
- * Only fixed values go out, never user data - see [AppFailure].
+ * version itself; this adds the state of the phone and of call detection, which is usually what
+ * explains a failure. Only fixed values go out, never user data - see [AppFailure].
  *
  * Crashlytics keeps only 8 non-fatals per session, so one failure hitting every schedule at once
- * would crowd out everything else. Each type reports at most once per [REPEAT_WINDOW_MS].
+ * would crowd out everything else. Each failure (its class plus its "stage" detail) reports at most
+ * once per [REPEAT_WINDOW_MS], and the next report carries how many repeats were held back
+ * ("suppressed_since_last"), so a recurring failure stays visible instead of going quiet for
+ * hours. Every occurrence, reported or not, is still written to the local diagnostic journal.
  */
 object CrashReporter {
     private const val TAG = "CrashReporter"
-    private const val REPEAT_WINDOW_MS = 6 * 60 * 60 * 1000L
+    private const val REPEAT_WINDOW_MS = 30 * 60 * 1000L
 
     private var appContext: Context? = null
-    private val lastReportedAt = ConcurrentHashMap<Class<*>, Long>()
+    private val limiter = FailureRateLimiter(REPEAT_WINDOW_MS)
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -45,15 +51,28 @@ object CrashReporter {
     }
 
     fun report(failure: AppFailure) {
-        val now = System.currentTimeMillis()
-        val last = lastReportedAt[failure.javaClass]
-        if (last != null && now - last < REPEAT_WINDOW_MS) return
-        lastReportedAt[failure.javaClass] = now
+        val key = failure.javaClass.name + ":" + failure.details["stage"].orEmpty()
+        val decision = limiter.check(key)
+        Diag.log(
+            com.pragmaapps.keepintouch.data.diagnostics.DiagStage.ANOMALY,
+            com.pragmaapps.keepintouch.data.diagnostics.DiagEvent.ANOMALY,
+            Diag.NO_CORRELATION,
+            "failure" to com.pragmaapps.keepintouch.data.diagnostics.Code(failure.javaClass.simpleName),
+            "sent" to decision.allowed
+        )
+        if (!decision.allowed) return
+        send(failure, decision.suppressedSinceLast)
+    }
 
+    /** For callers that already rate-limit (AnomalyReporter). */
+    fun reportUnthrottled(failure: AppFailure) = send(failure, 0)
+
+    private fun send(failure: AppFailure, suppressed: Int) {
         try {
             refreshDeviceState()
             val keys = CustomKeysAndValues.Builder()
             failure.details.forEach { (key, value) -> keys.putString(key, value) }
+            if (suppressed > 0) keys.putInt("suppressed_since_last", suppressed)
             FirebaseCrashlytics.getInstance().recordException(failure, keys.build())
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to report ${failure.javaClass.simpleName}", t)
@@ -80,6 +99,17 @@ object CrashReporter {
         keys.putString("device_brand", DeviceVendor.brand)
         keys.putBoolean("device_verified_vendor", DeviceVendor.isVerified)
         keys.putBoolean("perm_call_screening", AppPermissions.isGranted(context, OptionalPermission.CALL_SCREENING))
+        // Model line and OS/app build, so a report can be matched to a device family without the user.
+        keys.putString("device_model", DeviceInfo.model)
+        keys.putString("android_release", DeviceInfo.androidRelease)
+        keys.putInt("android_sdk", DeviceInfo.sdk)
+        keys.putString("build_incremental", DeviceInfo.buildIncremental)
+        keys.putString("oem_version", DeviceInfo.oemVersion)
+        keys.putString("app_version", DeviceInfo.appVersionName(context))
+        keys.putLong("app_version_code", DeviceInfo.appVersionCode(context))
+        keys.putString("process_id", Diag.processId)
+        keys.putString("tracker_state", CallDetectionState.trackerState.name.lowercase())
+        keys.putString("processing_stage", CallDetectionState.processingStage.name.lowercase())
         return keys.build()
     }
 

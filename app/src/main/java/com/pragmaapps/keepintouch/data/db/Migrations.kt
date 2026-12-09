@@ -142,4 +142,34 @@ object Migrations {
             db.execSQL("DROP TABLE IF EXISTS `log_entries`")
         }
     }
+
+    /**
+     * Durable pipeline state on call_events (see ProcessingState), and one completion per call event.
+     * Existing finalized rows are marked terminal so recovery never re-processes an old call; open
+     * rows stay OBSERVED. Existing completions that share a callEventId (the same call completing
+     * twice - the duplicate the new unique index forbids) are collapsed to the earliest one before
+     * the index is built; nothing else is deleted.
+     */
+    val MIGRATION_8_9 = object : Migration(8, 9) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `call_events` ADD COLUMN `processingState` TEXT NOT NULL DEFAULT 'OBSERVED'")
+            db.execSQL("ALTER TABLE `call_events` ADD COLUMN `attemptCount` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `call_events` ADD COLUMN `nextAttemptAt` INTEGER")
+            db.execSQL("ALTER TABLE `call_events` ADD COLUMN `stateUpdatedAt` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `call_events` ADD COLUMN `outcome` TEXT")
+            db.execSQL("ALTER TABLE `call_events` ADD COLUMN `episodeId` TEXT NOT NULL DEFAULT ''")
+            db.execSQL(
+                "UPDATE `call_events` SET `processingState` = 'COMPLETED', `outcome` = 'COMPLETED_SCHEDULE' " +
+                    "WHERE `endTime` IS NOT NULL AND `qualified` = 1 AND `matchedScheduleId` IS NOT NULL"
+            )
+            db.execSQL("UPDATE `call_events` SET `processingState` = 'DISCARDED' WHERE `endTime` IS NOT NULL AND `processingState` = 'OBSERVED'")
+
+            db.execSQL(
+                "DELETE FROM `schedule_completions` WHERE `callEventId` IS NOT NULL AND `id` NOT IN " +
+                    "(SELECT MIN(`id`) FROM `schedule_completions` WHERE `callEventId` IS NOT NULL GROUP BY `callEventId`)"
+            )
+            db.execSQL("DROP INDEX IF EXISTS `index_schedule_completions_callEventId`")
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_schedule_completions_callEventId` ON `schedule_completions` (`callEventId`)")
+        }
+    }
 }

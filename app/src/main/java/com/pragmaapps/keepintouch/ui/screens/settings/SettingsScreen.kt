@@ -52,6 +52,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.pragmaapps.keepintouch.debugtools.DebugTools
 import com.pragmaapps.keepintouch.ui.components.PermissionStatusCard
 import com.pragmaapps.keepintouch.ui.navigation.MissingPermissionsGate
 import com.pragmaapps.keepintouch.ui.navigation.ForegroundResetGate
@@ -62,6 +63,7 @@ import com.pragmaapps.keepintouch.ui.theme.extendedColors
 @Composable
 fun SettingsScreen(
     onOpenReminders: () -> Unit = {},
+    onOpenDebug: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -221,6 +223,8 @@ fun SettingsScreen(
                     }
                 }
             }
+            // Gated by the enableDebugTools flag in build.gradle.kts (compile-time constant).
+            if (DebugTools.enabled) item { DebugTools.SettingsSection(onOpenDebug) }
             item { Spacer(Modifier.height(Spacing.xxl)) }
         }
     }

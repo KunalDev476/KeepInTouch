@@ -1,6 +1,8 @@
 package com.pragmaapps.keepintouch
 
 import com.pragmaapps.keepintouch.data.permissions.OptionalPermission
+import com.pragmaapps.keepintouch.data.notification.TrackerOwner
+import com.pragmaapps.keepintouch.data.notification.TrackerReason
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -80,6 +82,8 @@ import com.pragmaapps.keepintouch.data.notification.PhoneCallStateTracker
 import com.pragmaapps.keepintouch.data.permissions.AppPermissions
 import com.pragmaapps.keepintouch.data.prefs.OnboardingPreferences
 import com.pragmaapps.keepintouch.data.permissions.CallScreeningSource
+import com.pragmaapps.keepintouch.notification.ListenerRecovery
+import com.pragmaapps.keepintouch.notification.RebindReason
 import com.pragmaapps.keepintouch.data.logging.AppAnalytics
 import com.pragmaapps.keepintouch.data.logging.Breadcrumb
 import com.pragmaapps.keepintouch.data.logging.Breadcrumbs
@@ -91,6 +95,7 @@ import com.pragmaapps.keepintouch.ui.navigation.ForegroundResetGate
 import com.pragmaapps.keepintouch.ui.navigation.LocalBottomBarInset
 import com.pragmaapps.keepintouch.ui.navigation.MissingPermissionsGate
 import com.pragmaapps.keepintouch.ui.navigation.Transitions
+import com.pragmaapps.keepintouch.debugtools.DebugTools
 import com.pragmaapps.keepintouch.ui.screens.confirm.ConfirmScreen
 import com.pragmaapps.keepintouch.ui.screens.contactdetail.ContactDetailScreen
 import com.pragmaapps.keepintouch.ui.screens.onboarding.CallScreeningPermissionScreen
@@ -174,7 +179,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         CrashReporter.refreshDeviceState()
         contactsChangeObserver.register()
-        phoneCallStateTracker.register()
+        // Only makes sure tracking exists (READ_PHONE_STATE may have just been granted) - the
+        // application owns it, and no Activity lifecycle callback ever unregisters it.
+        phoneCallStateTracker.ensureRegistered(TrackerOwner.ACTIVITY, TrackerReason.ACTIVITY_RESUME)
+        // Reopening the app is the moment to win back a listener the phone dropped (e.g. after the app was swiped away).
+        ListenerRecovery.ensureConnected(this, RebindReason.ACTIVITY_RESUME)
         // Picks up contact renames made while the app was closed and the observer wasn't running
         // (e.g. the listener service isn't enabled), before any screen shows a stale name.
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
@@ -315,9 +324,12 @@ private fun KeepInTouchRoot(
                     popExitTransition = { Transitions.tabExit() }
                 ) {
                     SettingsScreen(
-                        onOpenReminders = { navController.navigate(ROUTE_REMINDERS) }
+                        onOpenReminders = { navController.navigate(ROUTE_REMINDERS) },
+                        onOpenDebug = { navController.navigate(DebugTools.ROUTE_DEBUG) }
                     )
                 }
+                // Only does anything in a debug build; the release source set's version adds nothing.
+                DebugTools.addRoutes(this, navController)
                 composable(
                     ROUTE_REMINDERS,
                     enterTransition = { Transitions.pushEnter() },
@@ -401,7 +413,10 @@ private fun KeepInTouchRoot(
     // (from Settings, or from code). Over the app for the same reasons as the screen above.
     AnimatedVisibility(
         visible = MissingPermissionsGate.showingCallScreening,
-        exit = fadeOut(tween(260))
+        // Same push/pop motion as every other stacked screen (Transitions.push*/pop*), instead of
+        // AnimatedVisibility's default expand-from-the-top-left.
+        enter = Transitions.pushEnter(),
+        exit = Transitions.popExit()
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Box(Modifier.systemBarsPadding()) {

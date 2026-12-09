@@ -8,6 +8,14 @@ import android.content.Context
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import com.pragmaapps.keepintouch.data.logging.AppLogger
+import com.pragmaapps.keepintouch.data.diagnostics.Anomaly
+import com.pragmaapps.keepintouch.data.diagnostics.AnomalyReason
+import com.pragmaapps.keepintouch.data.diagnostics.AnomalyReporter
+import com.pragmaapps.keepintouch.data.diagnostics.CallDetectionState
+import com.pragmaapps.keepintouch.data.diagnostics.Diag
+import com.pragmaapps.keepintouch.data.diagnostics.DiagEvent
+import com.pragmaapps.keepintouch.data.diagnostics.DiagStage
+import com.pragmaapps.keepintouch.data.diagnostics.ProcessingStage
 import com.pragmaapps.keepintouch.data.logging.CallNotificationPostedFailed
 import com.pragmaapps.keepintouch.data.logging.CallNotificationRemovedFailed
 import com.pragmaapps.keepintouch.data.logging.CallSessionEndFailed
@@ -16,7 +24,8 @@ import com.pragmaapps.keepintouch.data.prefs.DetectionPreferences
 import com.pragmaapps.keepintouch.domain.model.CallEvent
 import com.pragmaapps.keepintouch.domain.model.Direction
 import com.pragmaapps.keepintouch.domain.repository.CallEventRepository
-import com.pragmaapps.keepintouch.domain.usecase.ProcessFinalizedCallUseCase
+import com.pragmaapps.keepintouch.domain.model.CallOutcome
+import com.pragmaapps.keepintouch.domain.model.ProcessingState
 import com.pragmaapps.keepintouch.domain.util.CallSession
 import com.pragmaapps.keepintouch.domain.util.CellularCallTiming
 import com.pragmaapps.keepintouch.domain.util.DialerCallSignals
@@ -25,6 +34,8 @@ import com.pragmaapps.keepintouch.domain.util.QualifyingCallRule
 import com.pragmaapps.keepintouch.domain.util.SESSION_POST_TIME_GRACE_MS
 import com.pragmaapps.keepintouch.notification.isCellularDialerPackage
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import com.pragmaapps.keepintouch.notification.WhatsAppCallListenerService
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -58,7 +69,7 @@ private const val STATUS_CLEARED_MARKER = "STATUS_CLEARED_ANSWER"
 class CallEpisodeProcessor @Inject constructor(
     @ApplicationContext private val context: Context,
     private val callEventRepository: CallEventRepository,
-    private val processFinalizedCall: ProcessFinalizedCallUseCase,
+    private val pipeline: CallEventPipeline,
     private val detectionPreferences: DetectionPreferences,
     private val phoneCallStateTracker: PhoneCallStateTracker,
     private val screenedCallStore: ScreenedCallStore,
@@ -66,45 +77,130 @@ class CallEpisodeProcessor @Inject constructor(
 ) {
     private val mutex = Mutex()
 
-    suspend fun onPosted(sbn: StatusBarNotification) {
-        try {
-            mutex.withLock { handlePosted(sbn) }
-        } catch (t: Throwable) {
-            AppLogger.e(TAG, "onPosted failed for key=${sbn.key}; episode processing continues for others", t)
-            CrashReporter.report(CallNotificationPostedFailed(t))
+    /** Dispatches one queued event. Called only by [CallEventQueue], one event at a time, in arrival order. */
+    suspend fun handle(event: QueuedEvent) {
+        when (event) {
+            is QueuedEvent.Posted -> onPosted(event.sbn, event.receivedAtMs, event.receivedAtElapsedMs)
+            is QueuedEvent.Removed -> onRemoved(event.sbn, event.receivedAtMs, event.receivedAtElapsedMs)
+            is QueuedEvent.SessionEnded -> onCallSessionEnded(event.session)
+            is QueuedEvent.Reconcile -> reconcile(event.activeKeys)
         }
     }
 
-    suspend fun onRemoved(sbn: StatusBarNotification) {
+    suspend fun onPosted(
+        sbn: StatusBarNotification,
+        receivedAtMs: Long = System.currentTimeMillis(),
+        receivedAtElapsedMs: Long = SystemClock.elapsedRealtime()
+    ) {
         try {
-            mutex.withLock { handleRemoved(sbn) }
+            CallDetectionState.processingStage = ProcessingStage.EPISODE
+            mutex.withLock { handlePosted(sbn, receivedAtElapsedMs) }
         } catch (t: Throwable) {
-            AppLogger.e(TAG, "onRemoved failed for key=${sbn.key}", t)
+            if (t is CancellationException) throw t
+            AppLogger.e(TAG, "onPosted failed; episode processing continues for others", t)
+            AnomalyReporter.report(Anomaly.STAGE_EXCEPTION, AnomalyReason.EXCEPTION_THROWN, ProcessingStage.EPISODE, cause = t)
+            CrashReporter.report(CallNotificationPostedFailed(t))
+        } finally {
+            CallDetectionState.processingStage = ProcessingStage.IDLE
+        }
+    }
+
+    suspend fun onRemoved(
+        sbn: StatusBarNotification,
+        receivedAtMs: Long = System.currentTimeMillis(),
+        receivedAtElapsedMs: Long = SystemClock.elapsedRealtime()
+    ) {
+        try {
+            CallDetectionState.processingStage = ProcessingStage.EPISODE
+            mutex.withLock { handleRemoved(sbn, receivedAtMs, receivedAtElapsedMs) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            AppLogger.e(TAG, "onRemoved failed", t)
+            AnomalyReporter.report(Anomaly.STAGE_EXCEPTION, AnomalyReason.EXCEPTION_THROWN, ProcessingStage.EPISODE, cause = t)
             CrashReporter.report(CallNotificationRemovedFailed(t))
+        } finally {
+            CallDetectionState.processingStage = ProcessingStage.IDLE
         }
     }
 
     /** Called for every call-state session that ends (IDLE) - see PhoneCallStateTracker.sessions. */
     suspend fun onCallSessionEnded(session: CallSession) {
         try {
+            CallDetectionState.processingStage = ProcessingStage.EPISODE
             mutex.withLock { handleSessionEnded(session) }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             AppLogger.e(TAG, "onCallSessionEnded failed", t)
+            AnomalyReporter.report(Anomaly.STAGE_EXCEPTION, AnomalyReason.EXCEPTION_THROWN, ProcessingStage.EPISODE, cause = t)
             CrashReporter.report(CallSessionEndFailed(t))
+        } finally {
+            CallDetectionState.processingStage = ProcessingStage.IDLE
         }
     }
 
-    private suspend fun handlePosted(sbn: StatusBarNotification) {
+    /**
+     * Closes episodes that lost their end signal (see [EpisodeReconciliation]). [activeKeys] are the
+     * notifications showing right now when the listener reconnects, or null for the periodic check.
+     */
+    suspend fun reconcile(activeKeys: Set<String>?) {
+        try {
+            mutex.withLock {
+                val now = System.currentTimeMillis()
+                var closed = 0
+                for (episode in callEventRepository.findOpenEpisodes()) {
+                    val decision = EpisodeReconciliation.decide(
+                        episode, now, activeKeys, phoneCallStateTracker.isCallActive, isCellularDialerPackage(episode.packageName)
+                    )
+                    val correlation = episode.episodeId.ifEmpty { Diag.NO_CORRELATION }
+                    when (decision.action) {
+                        EpisodeReconciliation.Action.KEEP -> Unit
+                        EpisodeReconciliation.Action.REPORT_ONLY ->
+                            AnomalyReporter.report(Anomaly.EPISODE_OPEN_TOO_LONG, AnomalyReason.OPEN_OVER_LIMIT, ProcessingStage.EPISODE, correlation)
+                        EpisodeReconciliation.Action.CLOSE_INCOMPLETE -> {
+                            closeIncomplete(episode, now, decision.why)
+                            closed++
+                        }
+                    }
+                }
+                Diag.log(DiagStage.EPISODE, DiagEvent.EPISODE_RECONCILED, Diag.NO_CORRELATION, "closed" to closed, "had_active_list" to (activeKeys != null))
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            AppLogger.e(TAG, "reconcile failed", t)
+            AnomalyReporter.report(Anomaly.STAGE_EXCEPTION, AnomalyReason.EXCEPTION_THROWN, ProcessingStage.EPISODE, cause = t)
+        }
+    }
+
+    private suspend fun closeIncomplete(episode: CallEvent, now: Long, why: EpisodeReconciliation.Why) {
+        if (episode.endTime != null) return
+        val correlation = episode.episodeId.ifEmpty { Diag.NO_CORRELATION }
+        if (why == EpisodeReconciliation.Why.ABANDONED) {
+            AnomalyReporter.report(Anomaly.EPISODE_OPEN_TOO_LONG, AnomalyReason.OPEN_OVER_LIMIT, ProcessingStage.EPISODE, correlation)
+        }
+        callEventRepository.update(
+            episode.copy(
+                statesSeen = "${episode.statesSeen};RECONCILED_${why.name}",
+                endTime = now,
+                inferredDurationMs = null,
+                qualified = false,
+                processingState = ProcessingState.DISCARDED,
+                outcome = CallOutcome.EPISODE_INCOMPLETE,
+                stateUpdatedAt = now
+            )
+        )
+        Diag.log(DiagStage.EPISODE, DiagEvent.EPISODE_RECONCILED, correlation, "why" to why, "connected" to episode.connected)
+    }
+
+    private suspend fun handlePosted(sbn: StatusBarNotification, elapsedNow: Long) {
         val parsed = CallNotificationExtras.parse(sbn)
         if (parsed.callType == null) {
             AppLogger.d(
                 TAG,
                 "Tracking call-shaped notification without android.callType from ${sbn.packageName} " +
-                    "(key=${sbn.key}) - falling back to showChronometer=${parsed.showChronometer}/statusText=\"${parsed.statusText}\""
+                    "- falling back to showChronometer=${parsed.showChronometer}"
             )
         }
 
-        val elapsedNow = SystemClock.elapsedRealtime()
         val stateLabel = stateLabelFor(parsed.callType)
         val jsonEntry = CallNotificationExtras.toJson(sbn, parsed, elapsedNow)
         // Only ever returns an in-flight (unfinalized) episode for this key - notifKey can be
@@ -117,7 +213,8 @@ class CallEpisodeProcessor @Inject constructor(
         // That's the same call's leftover, not a new one - starting an episode for it would record
         // and match the call a second time.
         if (existing == null && isPostCallRepost(sbn)) {
-            AppLogger.d(TAG, "Ignoring dialer re-post after its call ended (key=${sbn.key}, statusText=\"${parsed.statusText}\")")
+            AppLogger.d(TAG, "Ignoring dialer re-post after its call ended")
+            Diag.log(DiagStage.EPISODE, DiagEvent.EPISODE_DUPLICATE_IGNORED, Diag.NO_CORRELATION, "why_repost" to true)
             return
         }
 
@@ -134,11 +231,7 @@ class CallEpisodeProcessor @Inject constructor(
             existing.notificationName != DialerCallSignals.UNKNOWN_NAME && parsed.callerName != existing.notificationName &&
             !isSameCallerShownDifferently(existing, parsed.callerName)
         ) {
-            AppLogger.d(
-                TAG,
-                "notifKey=${sbn.key} reused for a different caller (\"${existing.notificationName}\" -> " +
-                    "\"${parsed.callerName}\") - finalizing the stale episode instead of merging into it"
-            )
+            AppLogger.d(TAG, "Notification key reused for a different caller - finalizing the stale episode instead of merging into it")
             finalizeEpisode(existing, System.currentTimeMillis(), elapsedNow, reason = "STALE_KEY_REUSE")
             existing = null
         }
@@ -165,6 +258,12 @@ class CallEpisodeProcessor @Inject constructor(
         // (and reliable) on every source captured so far, WhatsApp and cellular alike.
         val isOngoingNow = parsed.showChronometer
 
+        // The same callback delivered twice (same state at the same post time) changes nothing.
+        if (existing != null && "$stateLabel@post=${sbn.postTime}" in existing.statesSeen.split(';')) {
+            Diag.log(DiagStage.EPISODE, DiagEvent.EPISODE_DUPLICATE_IGNORED, existing.episodeId.ifEmpty { Diag.NO_CORRELATION })
+            return
+        }
+
         if (existing == null) {
             val direction = computeDirection(Direction.UNKNOWN, parsed)
             val event = CallEvent(
@@ -186,9 +285,17 @@ class CallEpisodeProcessor @Inject constructor(
                 avatarHash = avatarHashNow,
                 matchedScheduleId = null,
                 matchConfidence = null,
-                rawJson = CallNotificationExtras.mergeJsonArray(null, jsonEntry)
+                rawJson = CallNotificationExtras.mergeJsonArray(null, jsonEntry),
+                episodeId = Diag.newId(),
+                stateUpdatedAt = System.currentTimeMillis()
             )
             callEventRepository.upsert(event)
+            Diag.log(
+                DiagStage.EPISODE, DiagEvent.EPISODE_OPENED, event.episodeId,
+                "source" to CallSourceKind.of(sbn.packageName, isCellularDialerPackage(sbn.packageName)),
+                "direction" to direction, "connected" to isOngoingNow,
+                "session" to com.pragmaapps.keepintouch.data.diagnostics.Code(phoneCallStateTracker.currentSessionCorrelationId)
+            )
         } else {
             val direction = computeDirection(existing.direction, parsed)
             // An outgoing dialer call that never shows a chronometer: its status text clearing
@@ -200,7 +307,7 @@ class CallEpisodeProcessor @Inject constructor(
                 phoneCallStateTracker.isTracking && phoneCallStateTracker.isCallActive &&
                 DialerCallSignals.isOutgoingAnswerTransition(CallNotificationExtras.lastStatusText(existing.rawJson), parsed.statusText)
             if (answeredByStatus) {
-                AppLogger.d(TAG, "Outgoing dialer call answered - status text cleared (key=${sbn.key})")
+                AppLogger.d(TAG, "Outgoing dialer call answered - status text cleared")
             }
             val updated = existing.copy(
                 statesSeen = "${existing.statesSeen};$stateLabel@post=${sbn.postTime}" +
@@ -221,15 +328,23 @@ class CallEpisodeProcessor @Inject constructor(
                 rawJson = CallNotificationExtras.mergeJsonArray(existing.rawJson, jsonEntry)
             )
             callEventRepository.update(updated)
+            Diag.log(
+                DiagStage.EPISODE, DiagEvent.EPISODE_UPDATED, existing.episodeId.ifEmpty { Diag.NO_CORRELATION },
+                "direction" to direction, "connected" to updated.connected
+            )
         }
     }
 
-    private suspend fun handleRemoved(sbn: StatusBarNotification) {
+    private suspend fun handleRemoved(sbn: StatusBarNotification, receivedAtMs: Long, receivedAtElapsedMs: Long) {
         val existing = callEventRepository.findByNotifKey(sbn.key) ?: run {
-            AppLogger.d(TAG, "onNotificationRemoved for unknown key=${sbn.key}; no episode to finalize")
+            AppLogger.d(TAG, "onNotificationRemoved for a notification with no open episode")
+            Diag.log(DiagStage.EPISODE, DiagEvent.EPISODE_UNKNOWN_REMOVAL, Diag.NO_CORRELATION)
             return
         }
-        if (existing.endTime != null) return // already finalized (duplicate removal callback)
+        if (existing.endTime != null) { // already finalized (duplicate removal callback)
+            Diag.log(DiagStage.EPISODE, DiagEvent.EPISODE_DUPLICATE_IGNORED, existing.episodeId.ifEmpty { Diag.NO_CORRELATION }, "why_removal" to true)
+            return
+        }
 
         // Fallback for one case only: a dialer call answered and kept on the full-screen call
         // screen. There (confirmed on a real device: ColorOS's com.android.incallui) the ringing
@@ -243,13 +358,13 @@ class CallEpisodeProcessor @Inject constructor(
         if (isAwaitingCallStateFallback(existing)) {
             if (AWAITING_IDLE_MARKER !in existing.statesSeen) {
                 callEventRepository.update(
-                    existing.copy(statesSeen = "${existing.statesSeen};$AWAITING_IDLE_MARKER@elapsed=${SystemClock.elapsedRealtime()}")
+                    existing.copy(statesSeen = "${existing.statesSeen};$AWAITING_IDLE_MARKER@elapsed=$receivedAtElapsedMs")
                 )
             }
-            AppLogger.d(TAG, "Dialer notification removed mid-call (key=${sbn.key}); waiting for call-state IDLE")
+            AppLogger.d(TAG, "Dialer notification removed mid-call; waiting for call-state IDLE")
             return
         }
-        finalizeEpisode(existing, System.currentTimeMillis(), SystemClock.elapsedRealtime(), reason = "REMOVED")
+        finalizeEpisode(existing, receivedAtMs, receivedAtElapsedMs, reason = "REMOVED")
     }
 
     private fun belongsToCurrentCall(episode: CallEvent): Boolean =
@@ -292,7 +407,9 @@ class CallEpisodeProcessor @Inject constructor(
         val sessionDialerEpisodes = callEventRepository.findPostedBetween(session.startedAtMs - SESSION_POST_TIME_GRACE_MS, session.idleAtMs)
             .filter { isCellularDialerPackage(it.packageName) && session.covers(it.postTime) }
         if (sessionDialerEpisodes.isEmpty()) {
+            checkListenerSilence(session)
             recordUnnamedCall(session)
+            verifyPersisted(session)
             return
         }
         // If some notification for this call did show a chronometer (e.g. the in-call UI used a
@@ -310,6 +427,28 @@ class CallEpisodeProcessor @Inject constructor(
                     finalizeWithSession(episode, session, reason = "PHONE_IDLE_FALLBACK")
                 }
             }
+    }
+
+    /**
+     * An answered call the phone reported, while the listener claims to be connected, yet no call
+     * notification callback of any dialer or WhatsApp kind arrived around it: Android never
+     * delivered one (or the listener is silently unbound). Journaled and rate-limit reported.
+     */
+    private fun checkListenerSilence(session: CallSession) {
+        if (CellularCallTiming.offhookDurationMs(session) == null) return
+        if (!WhatsAppCallListenerService.isConnected) return
+        if (CallDetectionState.lastRelevantCallbackAtMs >= session.startedAtMs - SESSION_POST_TIME_GRACE_MS) return
+        AnomalyReporter.report(Anomaly.LISTENER_SILENT_DURING_CALL, AnomalyReason.NO_CALLBACKS_SEEN, ProcessingStage.EPISODE, phoneCallStateTracker.currentSessionCorrelationId)
+    }
+
+    /** A call long enough to qualify must leave a saved event behind - if nothing was persisted, say so. */
+    private suspend fun verifyPersisted(session: CallSession) {
+        val offhook = CellularCallTiming.offhookDurationMs(session) ?: return
+        if (offhook < detectionPreferences.settings.value.minDurationMs) return
+        val persisted = callEventRepository.findPostedBetween(session.startedAtMs - SESSION_POST_TIME_GRACE_MS, session.idleAtMs)
+        if (persisted.isEmpty()) {
+            AnomalyReporter.report(Anomaly.NO_EVENT_PERSISTED, AnomalyReason.NOTHING_PERSISTED, ProcessingStage.EPISODE)
+        }
     }
 
     /** Finalizes a dialer episode with its call-state session supplying the timing. */
@@ -362,7 +501,11 @@ class CallEpisodeProcessor @Inject constructor(
             avatarHash = null,
             matchedScheduleId = null,
             matchConfidence = null,
-            rawJson = CallNotificationExtras.mergeJsonArray(null, sessionJson(session))
+            rawJson = CallNotificationExtras.mergeJsonArray(null, sessionJson(session)),
+            processingState = ProcessingState.DISCARDED,
+            outcome = CallOutcome.IDENTITY_UNAVAILABLE,
+            episodeId = Diag.newId(),
+            stateUpdatedAt = System.currentTimeMillis()
         )
         callEventRepository.upsert(event)
         Breadcrumbs.log(
@@ -374,6 +517,7 @@ class CallEpisodeProcessor @Inject constructor(
             "named" to false
         )
         AppLogger.i(TAG, "Call seen only via call state (no notification): offhook duration=${offhookDuration}ms - recorded for diagnostics only")
+        Diag.log(DiagStage.EPISODE, DiagEvent.EPISODE_FINALIZED, event.episodeId, "source" to CallSourceKind.PHONE_STATE, "named" to false)
     }
 
     /** A notification-less call named by the call-screening backup and timed by the call state. */
@@ -406,7 +550,9 @@ class CallEpisodeProcessor @Inject constructor(
             rawJson = CallNotificationExtras.mergeJsonArray(
                 CallNotificationExtras.mergeJsonArray(null, screenedJson(screened)),
                 sessionJson(session)
-            )
+            ),
+            episodeId = Diag.newId(),
+            stateUpdatedAt = System.currentTimeMillis()
         )
         val id = callEventRepository.upsert(draft)
         AppLogger.i(TAG, "Call seen via call state with no notification - named by call screening")
@@ -485,12 +631,12 @@ class CallEpisodeProcessor @Inject constructor(
         )
 
         val finalized = enriched.copy(
+            episodeId = enriched.episodeId.ifEmpty { Diag.newId() },
             statesSeen = "${enriched.statesSeen};$stateTrace",
             endTime = endTime,
             inferredDurationMs = inferredDuration,
             qualified = qualified
         )
-        callEventRepository.update(finalized)
         Breadcrumbs.log(
             Breadcrumb.CALL_EPISODE_ENDED,
             "source" to CallSourceKind.of(finalized.packageName, isCellularDialerPackage(finalized.packageName)),
@@ -501,12 +647,20 @@ class CallEpisodeProcessor @Inject constructor(
             "qualified" to qualified,
             "named" to (finalized.notificationName != DialerCallSignals.UNKNOWN_NAME)
         )
+        Diag.log(
+            DiagStage.EPISODE, DiagEvent.EPISODE_FINALIZED, finalized.episodeId.ifEmpty { Diag.NO_CORRELATION },
+            "source" to CallSourceKind.of(finalized.packageName, isCellularDialerPackage(finalized.packageName)),
+            "reason" to EndReason.of(reason), "direction" to finalized.direction, "connected" to finalized.connected,
+            "duration_s" to inferredDuration?.div(1000), "qualified" to qualified
+        )
         AppLogger.i(
             TAG,
-            "Call finalized ($reason): \"${finalized.notificationName}\" from ${finalized.packageName}, " +
-                "direction=${finalized.direction}, durationMs=$inferredDuration, qualified=$qualified"
+            "Call finalized ($reason) from ${finalized.packageName}, direction=${finalized.direction}, " +
+                "durationMs=$inferredDuration, qualified=$qualified"
         )
-        processFinalizedCall(finalized)
+        // Marked IN_PROGRESS before any downstream work, and only terminal once it succeeded.
+        CallDetectionState.processingStage = ProcessingStage.FINALIZE
+        pipeline.process(finalized)
     }
 
     private fun computeDurationMs(event: CallEvent, endTime: Long, endElapsed: Long): Long? {

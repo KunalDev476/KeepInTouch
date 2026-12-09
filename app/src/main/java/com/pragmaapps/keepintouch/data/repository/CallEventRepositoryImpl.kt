@@ -5,6 +5,7 @@ import com.pragmaapps.keepintouch.data.db.mapper.toDomain
 import com.pragmaapps.keepintouch.data.db.mapper.toEntity
 import com.pragmaapps.keepintouch.domain.model.CallEvent
 import com.pragmaapps.keepintouch.domain.model.Direction
+import com.pragmaapps.keepintouch.domain.model.ProcessingState
 import com.pragmaapps.keepintouch.domain.repository.CallEventRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -28,6 +29,11 @@ class CallEventRepositoryImpl @Inject constructor(
 
     override suspend fun findPostedBetween(fromMs: Long, toMs: Long): List<CallEvent> =
         dao.findPostedBetween(fromMs, toMs).map { it.toDomain() }
+
+    override suspend fun findOpenEpisodes(): List<CallEvent> = dao.findOpenEpisodes().map { it.toDomain() }
+
+    override suspend fun findByProcessingStates(states: List<ProcessingState>): List<CallEvent> =
+        dao.findByProcessingStates(states).map { it.toDomain() }
 
     override suspend fun findById(id: Long): CallEvent? = dao.findById(id)?.toDomain()
 

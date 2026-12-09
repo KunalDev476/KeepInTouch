@@ -1,5 +1,6 @@
 package com.pragmaapps.keepintouch.domain.util
 
+import com.pragmaapps.keepintouch.domain.model.CallOutcome
 import com.pragmaapps.keepintouch.domain.model.Direction
 
 /**
@@ -30,12 +31,17 @@ object QualifyingCallRule {
     )
 
     fun isQualified(signals: Signals, settings: DetectionSettings = DetectionSettings()): Boolean =
-        signals.connected &&
-            directionAllowed(signals.direction, settings) &&
-            !signals.isGroupCall &&
-            !signals.isVideo &&
-            signals.inferredDurationMs != null &&
-            signals.inferredDurationMs >= settings.minDurationMs
+        disqualification(signals, settings) == null
+
+    /** Why a call can't complete a schedule, or null when it qualifies. Checked in a fixed order. */
+    fun disqualification(signals: Signals, settings: DetectionSettings = DetectionSettings()): CallOutcome? = when {
+        !signals.connected -> CallOutcome.NOT_CONNECTED
+        signals.isGroupCall || signals.isVideo -> CallOutcome.VIDEO_OR_GROUP_CALL
+        signals.direction == Direction.UNKNOWN -> CallOutcome.DIRECTION_UNKNOWN
+        !directionAllowed(signals.direction, settings) -> CallOutcome.DIRECTION_DISABLED
+        signals.inferredDurationMs == null || signals.inferredDurationMs < settings.minDurationMs -> CallOutcome.BELOW_THRESHOLD
+        else -> null
+    }
 
     private fun directionAllowed(direction: Direction, settings: DetectionSettings): Boolean = when (direction) {
         Direction.INCOMING -> settings.countIncoming

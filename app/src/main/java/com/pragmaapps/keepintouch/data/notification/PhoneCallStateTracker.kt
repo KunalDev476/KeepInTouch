@@ -1,60 +1,87 @@
 package com.pragmaapps.keepintouch.data.notification
 
-import com.pragmaapps.keepintouch.data.logging.PhoneStateKind
-import com.pragmaapps.keepintouch.data.logging.Breadcrumbs
-import com.pragmaapps.keepintouch.data.logging.Breadcrumb
-import android.Manifest
-import android.content.Context
-import android.content.pm.PackageManager
 import android.telephony.SubscriptionManager
-import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
-import androidx.core.content.ContextCompat
+import com.pragmaapps.keepintouch.data.diagnostics.Anomaly
+import com.pragmaapps.keepintouch.data.diagnostics.AnomalyReason
+import com.pragmaapps.keepintouch.data.diagnostics.AnomalyReporter
+import com.pragmaapps.keepintouch.data.diagnostics.CallDetectionState
+import com.pragmaapps.keepintouch.data.diagnostics.Diag
+import com.pragmaapps.keepintouch.data.diagnostics.DiagEvent
+import com.pragmaapps.keepintouch.data.diagnostics.DiagStage
+import com.pragmaapps.keepintouch.data.diagnostics.ProcessingStage
+import com.pragmaapps.keepintouch.data.diagnostics.TrackerState
 import com.pragmaapps.keepintouch.data.logging.AppLogger
 import com.pragmaapps.keepintouch.data.logging.CrashReporter
 import com.pragmaapps.keepintouch.data.logging.PhoneStateTrackingFailed
 import com.pragmaapps.keepintouch.domain.util.CallSession
-import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 
 private const val TAG = "PhoneCallState"
 
+/** Who asked for registration, and why - recorded with every attempt. */
+enum class TrackerOwner { APPLICATION, ACTIVITY, LISTENER, SCREENING, SUBSCRIPTION_CHANGE, RETRY, TEST }
+
+enum class TrackerReason {
+    PROCESS_START, ACTIVITY_RESUME, LISTENER_CONNECTED, SCREENED_CALL, SUBSCRIPTIONS_CHANGED,
+    PERMISSION_GRANTED, PERMISSION_REVOKED, RETRY_FAILED_SUBSCRIPTION, TEST
+}
+
 /**
  * Tracks the telephony call state (RINGING / OFFHOOK / IDLE) via READ_PHONE_STATE, purely as a
  * duration fallback for one case: a dialer call kept on the full-screen call screen, whose
  * notifications never say when it was answered or ended (see CallEpisodeProcessor.handleRemoved).
- * Every other call is timed from notifications only. Never sees a phone number:
- * the call-state API doesn't expose one.
+ * Never sees a phone number: the call-state API doesn't expose one.
  *
- * One callback per active SIM subscription (a default-subscription TelephonyManager only reports
- * that one SIM's calls); the per-SIM states are folded into one aggregate, and a [CallSession] is
- * emitted on [sessions] each time the aggregate returns to IDLE.
+ * OWNERSHIP. [KeepInTouchApplication] is the one owner: it registers at process start and nothing
+ * ever unregisters on a lifecycle event of the notification listener, an Activity or a service.
+ * Those components only call [ensureRegistered] - idempotent and safe from any thread - to cover
+ * the cases where registration could not happen earlier (READ_PHONE_STATE granted later, a
+ * subscription that failed, a SIM inserted). [unregister] exists for the one real end-of-life
+ * case, the permission being revoked, and it records an anomaly if a call was active.
  *
- * Registered alongside ContactsChangeObserver: by WhatsAppCallListenerService, which keeps the
- * process alive in the background, and by MainActivity.onResume() in case READ_PHONE_STATE was
- * granted after the service connected. Every framework call is wrapped - a misbehaving OEM
- * telephony implementation must never take the listener or the app down.
+ * PER-SUBSCRIPTION. One callback per active SIM subscription, each registered, failed and retried
+ * on its own: a failure on one SIM never touches another SIM's working registration. The per-SIM
+ * states fold into one aggregate; a [CallSession] is emitted on [sessions] each time it returns to IDLE.
+ *
+ * SUBSCRIPTION CHANGES (SIM / eSIM inserted or removed, list empty at boot). The gateway's
+ * subscription listener triggers [refreshSubscriptions], which adds callbacks only for new
+ * subscriptions and removes only obsolete ones. A subscription that disappears during a call has
+ * its state dropped and the aggregate recomputed, so a vanished SIM can never pin the call as
+ * active forever; subscriptions that remain are untouched, so an active session carries on.
+ *
+ * Every framework call is wrapped - a misbehaving OEM telephony implementation must never take
+ * the app down.
  */
 @Singleton
-class PhoneCallStateTracker @Inject constructor(
-    @ApplicationContext private val context: Context
+class PhoneCallStateTracker internal constructor(
+    private val gateway: TelephonyGateway,
+    private val clock: () -> Long
 ) {
-    private val _sessions = MutableSharedFlow<CallSession>(extraBufferCapacity = 8)
-    val sessions: SharedFlow<CallSession> = _sessions.asSharedFlow()
+    @Inject
+    constructor(gateway: TelephonyGateway) : this(gateway, System::currentTimeMillis)
 
-    private val registrations = mutableListOf<Pair<TelephonyManager, TelephonyCallback>>()
-    private val stateBySubscription = mutableMapOf<Int, Int>()
+    private val sessionChannel = Channel<CallSession>(Channel.UNLIMITED)
+
+    /** Ended call sessions, each delivered exactly once to the single collector (KeepInTouchApplication). Never dropped. */
+    val sessions: Flow<CallSession> = sessionChannel.receiveAsFlow()
+
+    private val registrations = LinkedHashMap<Int, TelephonyRegistration>()
+    private var subscriptionObserver: TelephonyRegistration? = null
+    private val stateBySubscription = HashMap<Int, Int>()
     private var aggregateState = TelephonyManager.CALL_STATE_IDLE
+    private var observingSubscriptions = false
 
     private var sessionStartedAtMs: Long? = null
     private var ringingAtMs: Long? = null
     private var offhookAtMs: Long? = null
+    private var sessionCorrelationId: String = Diag.NO_CORRELATION
 
-    /** True while call-state callbacks are registered - only then can a dialer episode wait for IDLE. */
+    /** True while at least one call-state callback is registered - only then can a dialer episode wait for IDLE. */
     val isTracking: Boolean
         get() = synchronized(this) { registrations.isNotEmpty() }
 
@@ -74,77 +101,154 @@ class PhoneCallStateTracker @Inject constructor(
     val isCallActive: Boolean
         get() = synchronized(this) { aggregateState != TelephonyManager.CALL_STATE_IDLE }
 
-    fun isPermissionGranted(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+    /** Subscription ids that currently have a live callback. */
+    val registeredSubscriptionIds: Set<Int>
+        get() = synchronized(this) { registrations.keys.toSet() }
 
-    fun register() {
+    fun isPermissionGranted(): Boolean = try {
+        gateway.hasPermission()
+    } catch (t: Throwable) {
+        false
+    }
+
+    /**
+     * Makes sure every active subscription has a callback. Idempotent: calling it again changes
+     * nothing that already works. The initiating component and reason are recorded every time.
+     */
+    fun ensureRegistered(owner: TrackerOwner, reason: TrackerReason) {
         try {
-            registerUnsafe()
+            Diag.log(DiagStage.TRACKER, DiagEvent.TRACKER_REGISTER_ATTEMPT, Diag.NO_CORRELATION, "owner" to owner, "reason" to reason)
+            refreshSubscriptions(owner)
         } catch (t: Throwable) {
             AppLogger.e(TAG, "Failed to register call-state tracking - dialer call durations fall back to notifications only", t)
+            CallDetectionState.trackerState = TrackerState.FAILED
             CrashReporter.report(PhoneStateTrackingFailed("register", t))
-            unregister()
         }
     }
 
     @Synchronized
-    private fun registerUnsafe() {
-        if (registrations.isNotEmpty()) return
+    private fun refreshSubscriptions(owner: TrackerOwner) {
         if (!isPermissionGranted()) {
-            AppLogger.d(TAG, "READ_PHONE_STATE not granted; dialer call durations come from notifications only")
+            CallDetectionState.trackerState = if (registrations.isEmpty()) TrackerState.PERMISSION_MISSING else CallDetectionState.trackerState
+            Diag.log(DiagStage.TRACKER, DiagEvent.TRACKER_REGISTER_SKIPPED, Diag.NO_CORRELATION, "owner" to owner, "why_permission_missing" to true)
             return
         }
-        val baseManager = context.getSystemService(TelephonyManager::class.java) ?: return
-        val subscriptionIds = context.getSystemService(SubscriptionManager::class.java)
-            ?.activeSubscriptionInfoList
-            ?.map { it.subscriptionId }
-            .orEmpty()
+        observeSubscriptionChangesOnce()
 
-        if (subscriptionIds.isEmpty()) {
-            registerFor(baseManager, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
-        } else {
-            subscriptionIds.forEach { subId -> registerFor(baseManager.createForSubscriptionId(subId), subId) }
+        val wanted: Set<Int> = try {
+            gateway.activeSubscriptionIds().toSet().ifEmpty { setOf(SubscriptionManager.INVALID_SUBSCRIPTION_ID) }
+        } catch (t: Throwable) {
+            // Can't read the list: keep what already works, and make sure at least the default registration exists.
+            Diag.log(DiagStage.SUBSCRIPTION, DiagEvent.TRACKER_SUB_FAILED, Diag.NO_CORRELATION, "stage_list" to true)
+            CrashReporter.report(PhoneStateTrackingFailed("subscription_list", t))
+            if (registrations.isEmpty()) setOf(SubscriptionManager.INVALID_SUBSCRIPTION_ID) else registrations.keys.toSet()
         }
-        AppLogger.i(TAG, "Call-state tracking registered for ${registrations.size} subscription(s)")
-        Breadcrumbs.log(Breadcrumb.PHONE_STATE_TRACKING, "registered" to true, "subscriptions" to registrations.size)
-    }
 
-    private fun registerFor(manager: TelephonyManager, subscriptionId: Int) {
-        val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
-            override fun onCallStateChanged(state: Int) {
-                try {
-                    onSubscriptionState(subscriptionId, state)
-                } catch (t: Throwable) {
-                    AppLogger.e(TAG, "Failed to handle call state $state", t)
-                    CrashReporter.report(PhoneStateTrackingFailed("handle_state", t))
-                }
+        // Obsolete callbacks go; valid ones stay untouched.
+        (registrations.keys - wanted).forEach { removeSubscription(it) }
+
+        val failed = mutableSetOf<Int>()
+        (wanted - registrations.keys).forEach { subId ->
+            try {
+                registrations[subId] = gateway.registerCallState(subId) { state -> onSubscriptionState(subId, state) }
+                Diag.log(DiagStage.SUBSCRIPTION, DiagEvent.TRACKER_SUB_REGISTERED, Diag.NO_CORRELATION, "sub" to subId, "owner" to owner)
+            } catch (t: Throwable) {
+                failed += subId
+                AppLogger.e(TAG, "Failed to register call-state callback for subscription $subId", t)
+                Diag.log(DiagStage.SUBSCRIPTION, DiagEvent.TRACKER_SUB_FAILED, Diag.NO_CORRELATION, "sub" to subId, "owner" to owner)
+                CrashReporter.report(PhoneStateTrackingFailed("register_subscription", t))
             }
         }
-        manager.registerTelephonyCallback(context.mainExecutor, callback)
-        registrations += manager to callback
+        CallDetectionState.trackerState = when {
+            registrations.isEmpty() -> TrackerState.FAILED
+            failed.isNotEmpty() -> TrackerState.PARTIAL
+            else -> TrackerState.REGISTERED
+        }
+        Diag.log(
+            DiagStage.TRACKER, DiagEvent.TRACKER_REGISTER_DONE, Diag.NO_CORRELATION,
+            "registered" to registrations.size, "failed" to failed.size, "owner" to owner
+        )
     }
 
-    fun unregister() {
+    private fun observeSubscriptionChangesOnce() {
+        if (subscriptionObserver != null || observingSubscriptions) return
+        observingSubscriptions = true // a gateway may call back synchronously while registering
+        subscriptionObserver = try {
+            gateway.observeSubscriptionChanges {
+                Diag.log(DiagStage.SUBSCRIPTION, DiagEvent.TRACKER_SUBSCRIPTIONS_CHANGED)
+                ensureRegistered(TrackerOwner.SUBSCRIPTION_CHANGE, TrackerReason.SUBSCRIPTIONS_CHANGED)
+            }
+        } catch (t: Throwable) {
+            CrashReporter.report(PhoneStateTrackingFailed("subscription_listener", t))
+            null
+        }
+        if (subscriptionObserver == null) observingSubscriptions = false
+    }
+
+    private fun removeSubscription(subscriptionId: Int) {
+        val registration = registrations.remove(subscriptionId) ?: return
+        try {
+            registration.close()
+        } catch (t: Throwable) {
+            AppLogger.e(TAG, "Failed to unregister call-state callback", t)
+            CrashReporter.report(PhoneStateTrackingFailed("unregister", t))
+        }
+        Diag.log(DiagStage.SUBSCRIPTION, DiagEvent.TRACKER_SUB_REMOVED, Diag.NO_CORRELATION, "sub" to subscriptionId)
+        // A vanished SIM must not pin the aggregate at "in a call" forever.
+        if (stateBySubscription.remove(subscriptionId) != null) recomputeAggregate(clock())
+    }
+
+    /**
+     * Removes every callback. Only for the permission being revoked - no lifecycle event of any
+     * other component may call this. Anything in progress is kept, not cleared: if the callbacks
+     * come back, the call's IDLE still ends the session; and if a call was active, that is
+     * reported as an anomaly because its end can no longer be observed here.
+     */
+    fun unregister(owner: TrackerOwner, reason: TrackerReason) {
         synchronized(this) {
-            registrations.forEach { (manager, callback) ->
+            val callActive = aggregateState != TelephonyManager.CALL_STATE_IDLE
+            Diag.log(
+                DiagStage.TRACKER, DiagEvent.TRACKER_UNREGISTER, sessionCorrelationId,
+                "owner" to owner, "reason" to reason, "call_active" to callActive, "subscriptions" to registrations.size
+            )
+            if (callActive) {
+                AnomalyReporter.report(
+                    Anomaly.TRACKER_UNREGISTERED_DURING_CALL, AnomalyReason.CALL_ACTIVE_AT_UNREGISTER,
+                    ProcessingStage.IDLE, sessionCorrelationId
+                )
+            }
+            registrations.keys.toList().forEach { subId ->
+                val registration = registrations.remove(subId)
                 try {
-                    manager.unregisterTelephonyCallback(callback)
+                    registration?.close()
                 } catch (t: Throwable) {
                     AppLogger.e(TAG, "Failed to unregister call-state callback", t)
                     CrashReporter.report(PhoneStateTrackingFailed("unregister", t))
                 }
             }
-            if (registrations.isNotEmpty()) Breadcrumbs.log(Breadcrumb.PHONE_STATE_TRACKING, "registered" to false)
-            registrations.clear()
-            stateBySubscription.clear()
-            aggregateState = TelephonyManager.CALL_STATE_IDLE
-            resetSession()
+            try {
+                subscriptionObserver?.close()
+            } catch (t: Throwable) {
+                AppLogger.e(TAG, "Failed to stop watching subscriptions", t)
+            }
+            subscriptionObserver = null
+            observingSubscriptions = false
+            CallDetectionState.trackerState = TrackerState.UNREGISTERED
         }
     }
 
     @Synchronized
     private fun onSubscriptionState(subscriptionId: Int, state: Int) {
-        stateBySubscription[subscriptionId] = state
+        try {
+            stateBySubscription[subscriptionId] = state
+            recomputeAggregate(clock())
+        } catch (t: Throwable) {
+            AppLogger.e(TAG, "Failed to handle call state $state", t)
+            CrashReporter.report(PhoneStateTrackingFailed("handle_state", t))
+        }
+    }
+
+    private fun recomputeAggregate(now: Long) {
         val states = stateBySubscription.values
         val aggregate = when {
             TelephonyManager.CALL_STATE_RINGING in states -> TelephonyManager.CALL_STATE_RINGING
@@ -154,33 +258,50 @@ class PhoneCallStateTracker @Inject constructor(
         if (aggregate == aggregateState) return
         aggregateState = aggregate
 
-        val now = System.currentTimeMillis()
         AppLogger.d(TAG, "Call state -> ${labelFor(aggregate)} at $now")
-        Breadcrumbs.log(Breadcrumb.PHONE_STATE_CHANGED, "state" to PhoneStateKind.valueOf(labelFor(aggregate)))
+        Diag.log(DiagStage.SESSION, DiagEvent.PHONE_STATE, sessionCorrelationId, "state" to com.pragmaapps.keepintouch.data.logging.PhoneStateKind.valueOf(labelFor(aggregate)))
         when (aggregate) {
             TelephonyManager.CALL_STATE_RINGING -> {
-                if (sessionStartedAtMs == null) sessionStartedAtMs = now
+                beginSessionIfNeeded(now)
                 if (ringingAtMs == null) ringingAtMs = now
             }
             TelephonyManager.CALL_STATE_OFFHOOK -> {
-                if (sessionStartedAtMs == null) sessionStartedAtMs = now
+                beginSessionIfNeeded(now)
                 if (offhookAtMs == null) offhookAtMs = now
             }
             else -> {
                 val started = sessionStartedAtMs ?: return
                 val session = CallSession(started, ringingAtMs, offhookAtMs, idleAtMs = now)
+                val correlation = sessionCorrelationId
                 resetSession()
                 AppLogger.i(TAG, "Call session ended: ringing=${session.ringingAtMs} offhook=${session.offhookAtMs} idle=${session.idleAtMs}")
-                _sessions.tryEmit(session)
+                Diag.log(DiagStage.SESSION, DiagEvent.SESSION_ENDED, correlation, "had_offhook" to (session.offhookAtMs != null), "began_ringing" to session.beganRinging)
+                val sent = sessionChannel.trySend(session)
+                if (sent.isFailure) {
+                    Diag.log(DiagStage.SESSION, DiagEvent.SESSION_EMIT_FAILED, correlation)
+                    AnomalyReporter.report(Anomaly.SESSION_HANDOFF_FAILED, AnomalyReason.CHANNEL_REJECTED, ProcessingStage.QUEUE, correlation)
+                }
             }
         }
+    }
+
+    private fun beginSessionIfNeeded(now: Long) {
+        if (sessionStartedAtMs != null) return
+        sessionStartedAtMs = now
+        sessionCorrelationId = Diag.newId()
+        Diag.log(DiagStage.SESSION, DiagEvent.SESSION_STARTED, sessionCorrelationId)
     }
 
     private fun resetSession() {
         sessionStartedAtMs = null
         ringingAtMs = null
         offhookAtMs = null
+        sessionCorrelationId = Diag.NO_CORRELATION
     }
+
+    /** Correlation id of the session in progress (or "-"), for tying a notification episode to it. */
+    val currentSessionCorrelationId: String
+        get() = synchronized(this) { sessionCorrelationId }
 
     private fun labelFor(state: Int): String = when (state) {
         TelephonyManager.CALL_STATE_RINGING -> "RINGING"

@@ -1,5 +1,7 @@
 package com.pragmaapps.keepintouch.di
 
+import com.pragmaapps.keepintouch.data.db.RoomTransactionRunner
+import com.pragmaapps.keepintouch.domain.repository.TransactionRunner
 import com.pragmaapps.keepintouch.data.postcall.PostCallConfirmationNotifierImpl
 import com.pragmaapps.keepintouch.data.repository.CallEventRepositoryImpl
 import com.pragmaapps.keepintouch.data.repository.ContactRepositoryImpl
@@ -25,6 +27,14 @@ import javax.inject.Singleton
 @Module
 @InstallIn(SingletonComponent::class)
 abstract class RepositoryModule {
+
+    @Binds
+    @Singleton
+    abstract fun bindDetectionSettings(impl: com.pragmaapps.keepintouch.data.prefs.DetectionPreferences): com.pragmaapps.keepintouch.data.prefs.DetectionSettingsSource
+
+    @Binds
+    @Singleton
+    abstract fun bindTransactionRunner(impl: RoomTransactionRunner): TransactionRunner
 
     @Binds
     @Singleton
