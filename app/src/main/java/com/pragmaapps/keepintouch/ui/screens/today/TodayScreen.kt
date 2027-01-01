@@ -73,6 +73,10 @@ import com.pragmaapps.keepintouch.ui.components.ProgressRing
 import com.pragmaapps.keepintouch.ui.components.RecurrenceChip
 import com.pragmaapps.keepintouch.ui.components.ScheduleStatusIcon
 import com.pragmaapps.keepintouch.ui.navigation.LocalBottomBarInset
+import com.pragmaapps.keepintouch.ui.components.walkthrough.LocalWalkthroughState
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_TODAY_CREATED
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_TODAY_SUMMARY
+import com.pragmaapps.keepintouch.ui.components.walkthrough.walkthroughTarget
 import com.pragmaapps.keepintouch.ui.theme.Spacing
 
 @Composable
@@ -119,7 +123,7 @@ private fun TodayContent(
         TodayIntro()
 
         Row(
-            Modifier.fillMaxWidth().padding(Spacing.lg),
+            Modifier.fillMaxWidth().padding(Spacing.lg).walkthroughTarget(TARGET_TODAY_SUMMARY),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Spacing.lg)
         ) {
@@ -174,7 +178,11 @@ private fun TodayContent(
             )
             LazyColumn(contentPadding = PaddingValues(bottom = Spacing.xxl + LocalBottomBarInset.current)) {
                 items(uiState.items, key = { it.schedule.id }) { item ->
-                    Column(Modifier.animateItem()) {
+                    val tourKey = LocalWalkthroughState.current?.focusKey
+                    Column(
+                        Modifier.animateItem()
+                            .then(if (item.schedule.contactLookupKey == tourKey) Modifier.walkthroughTarget(TARGET_TODAY_CREATED) else Modifier)
+                    ) {
                         TodaySwipeableRow(
                             item = item,
                             onMarkDone = { onMarkDone(item) }

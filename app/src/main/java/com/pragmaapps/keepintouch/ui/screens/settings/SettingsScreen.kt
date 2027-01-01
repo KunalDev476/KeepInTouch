@@ -2,6 +2,10 @@
 
 package com.pragmaapps.keepintouch.ui.screens.settings
 
+import com.pragmaapps.keepintouch.ui.components.walkthrough.LocalWalkthroughState
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_SETTINGS
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_GO_REMINDERS
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_REMINDERS_CARD
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -58,10 +62,15 @@ import com.pragmaapps.keepintouch.ui.navigation.MissingPermissionsGate
 import com.pragmaapps.keepintouch.ui.navigation.ForegroundResetGate
 import com.pragmaapps.keepintouch.ui.navigation.LocalBottomBarInset
 import com.pragmaapps.keepintouch.ui.theme.Spacing
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_PERMISSIONS
+import com.pragmaapps.keepintouch.ui.components.walkthrough.walkthroughTarget
 import com.pragmaapps.keepintouch.ui.theme.extendedColors
 
 @Composable
 fun SettingsScreen(
+    onReplayTour: () -> Unit = {},
     onOpenReminders: () -> Unit = {},
     onOpenDebug: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel()
@@ -86,8 +95,19 @@ fun SettingsScreen(
         ActivityResultContracts.RequestPermission()
     ) { viewModel.refreshPermissionState() }
 
+    val listState = rememberLazyListState()
+    // The tour brings the card it is about to point at into view; the user can't scroll under its scrim.
+    val tourStep = LocalWalkthroughState.current?.current?.id
+    LaunchedEffect(tourStep) {
+        when (tourStep) {
+            STEP_SETTINGS -> listState.animateScrollToItem(0)
+            STEP_GO_REMINDERS -> listState.animateScrollToItem(REMINDERS_ITEM_INDEX)
+        }
+    }
+
     Scaffold(topBar = { TopAppBar(title = { Text("Settings") }) }) { padding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(start = Spacing.lg, end = Spacing.lg, top = 0.dp, bottom = Spacing.lg + LocalBottomBarInset.current)
         ) {
@@ -110,7 +130,7 @@ fun SettingsScreen(
                         contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
                     },
                     onResync = { viewModel.resyncContacts() },
-                    modifier = Modifier.padding(bottom = Spacing.sm)
+                    modifier = Modifier.padding(bottom = Spacing.sm).walkthroughTarget(TARGET_PERMISSIONS)
                 )
             }
             item {
@@ -174,7 +194,8 @@ fun SettingsScreen(
             item { SectionHeader("Reminders") }
             item {
                 Card(
-                    Modifier.fillMaxWidth().padding(bottom = Spacing.lg).clickable(onClick = onOpenReminders)
+                    Modifier.fillMaxWidth().padding(bottom = Spacing.lg)
+                        .walkthroughTarget(TARGET_REMINDERS_CARD).clickable(onClick = onOpenReminders)
                 ) {
                     Row(
                         Modifier.padding(Spacing.md).fillMaxWidth(),
@@ -195,6 +216,27 @@ fun SettingsScreen(
             }
 
             item { SectionHeader("About") }
+            item {
+                Card(
+                    Modifier.fillMaxWidth().padding(bottom = Spacing.sm).clickable(onClick = onReplayTour)
+                ) {
+                    Row(
+                        Modifier.padding(Spacing.md).fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column {
+                            Text("Replay app tour", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "See the quick walkthrough of the app again",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
+                    }
+                }
+            }
             item {
                 Card(
                     Modifier.fillMaxWidth().padding(bottom = Spacing.sm).clickable {
@@ -229,6 +271,9 @@ fun SettingsScreen(
         }
     }
 }
+
+/** Position of the "Call reminders" card in the list above; keep in step when adding items before it. */
+private const val REMINDERS_ITEM_INDEX = 9
 
 private const val PRIVACY_POLICY_URL = "https://pragmaapps.com/privacy-policy/"
 

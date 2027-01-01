@@ -24,6 +24,8 @@ sealed class Destination(
     data object Settings : Destination("settings", "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
 
     companion object {
-        val bottomBarDestinations = listOf(Today, People, Settings)
+        // Lazy: building the list during Destination's own class init left Destination.Today null
+        // when a subclass object was touched first (class-init cycle).
+        val bottomBarDestinations by lazy { listOf(Today, People, Settings) }
     }
 }

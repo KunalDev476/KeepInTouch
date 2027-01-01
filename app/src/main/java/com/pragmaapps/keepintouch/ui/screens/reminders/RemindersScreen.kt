@@ -2,6 +2,19 @@
 
 package com.pragmaapps.keepintouch.ui.screens.reminders
 
+import com.pragmaapps.keepintouch.ui.components.walkthrough.LocalWalkthroughState
+import com.pragmaapps.keepintouch.ui.components.walkthrough.WalkthroughDialogTip
+import com.pragmaapps.keepintouch.ui.components.walkthrough.walkthroughTarget
+import com.pragmaapps.keepintouch.ui.components.walkthrough.REMINDER_SCREEN_STEPS
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_DONE
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_REMINDER_PICK
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_REMINDER_CHANGE
+import com.pragmaapps.keepintouch.ui.components.walkthrough.EVENT_REMINDER_PICKER_OPENED
+import com.pragmaapps.keepintouch.ui.components.walkthrough.EVENT_REMINDER_SAVED
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_REMINDER_ROW
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_REMINDER_CHANGE
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -71,6 +84,14 @@ fun RemindersScreen(onBack: () -> Unit, viewModel: RemindersViewModel = hiltView
         if (!notificationsGranted()) {
             ForegroundResetGate.suppressNext()
             postNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Tour: with every reminder deleted there is nothing to show or change, so wrap up.
+    val tour = LocalWalkthroughState.current
+    LaunchedEffect(tour?.current?.id, uiState.isLoading, uiState.reminders.isEmpty()) {
+        if (!uiState.isLoading && uiState.reminders.isEmpty() && tour?.current?.id in REMINDER_SCREEN_STEPS) {
+            tour?.jumpTo(STEP_DONE)
         }
     }
 
@@ -148,7 +169,8 @@ fun RemindersScreen(onBack: () -> Unit, viewModel: RemindersViewModel = hiltView
                             onToggle = { enabled -> viewModel.setEnabled(reminder, enabled) },
                             onTimeChange = { hour, minute -> viewModel.updateTime(reminder, hour, minute) },
                             onDelete = { viewModel.delete(reminder) },
-                            modifier = Modifier.padding(bottom = Spacing.sm)
+                            modifier = Modifier.padding(bottom = Spacing.sm),
+                            tourTarget = reminder.id == uiState.reminders.first().id
                         )
                     }
                 }
@@ -182,11 +204,13 @@ private fun ReminderRow(
     onToggle: (Boolean) -> Unit,
     onTimeChange: (Int, Int) -> Unit,
     onDelete: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    tourTarget: Boolean = false
 ) {
+    val tour = LocalWalkthroughState.current
     var showPicker by remember { mutableStateOf(false) }
 
-    Card(modifier.fillMaxWidth()) {
+    Card(modifier.fillMaxWidth().then(if (tourTarget) Modifier.walkthroughTarget(TARGET_REMINDER_ROW) else Modifier)) {
         Row(
             Modifier.padding(Spacing.md).fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -200,7 +224,13 @@ private fun ReminderRow(
                 )
                 Text(reminder.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            OutlinedButton(onClick = { showPicker = true }) { Text("Change") }
+            OutlinedButton(
+                onClick = {
+                    showPicker = true
+                    tour?.notify(EVENT_REMINDER_PICKER_OPENED)
+                },
+                modifier = if (tourTarget) Modifier.walkthroughTarget(TARGET_REMINDER_CHANGE) else Modifier
+            ) { Text("Change") }
             Switch(checked = reminder.enabled, onCheckedChange = onToggle)
             IconButton(onClick = onDelete) {
                 Icon(Icons.Filled.Delete, contentDescription = "Delete reminder")
@@ -209,6 +239,10 @@ private fun ReminderRow(
     }
 
     if (showPicker) {
+        // Closed any way but OK while the tour is waiting on it: go back to "Tap Change".
+        DisposableEffect(Unit) {
+            onDispose { if (tour?.current?.id == STEP_REMINDER_PICK) tour.jumpTo(STEP_REMINDER_CHANGE) }
+        }
         SimpleTimePickerDialog(
             initialHour = reminder.hour,
             initialMinute = reminder.minute,
@@ -216,6 +250,7 @@ private fun ReminderRow(
             onConfirm = { hour, minute ->
                 onTimeChange(hour, minute)
                 showPicker = false
+                tour?.notify(EVENT_REMINDER_SAVED)
             }
         )
     }
@@ -229,13 +264,18 @@ private fun SimpleTimePickerDialog(
     onConfirm: (hour: Int, minute: Int) -> Unit
 ) {
     val state = rememberTimePickerState(initialHour = initialHour, initialMinute = initialMinute, is24Hour = false)
+    // Read here: the dialog is its own window, and only shows the tour's tip while the tour is on it.
+    val tour = LocalWalkthroughState.current
     Dialog(onDismissRequest = onDismiss) {
-        Card {
-            Column(Modifier.padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                TimePicker(state = state)
-                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                    OutlinedButton(onClick = onDismiss) { Text("Cancel") }
-                    Button(onClick = { onConfirm(state.hour, state.minute) }) { Text("OK") }
+        Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
+            tour?.let { WalkthroughDialogTip(it) }
+            Card {
+                Column(Modifier.padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                    TimePicker(state = state)
+                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                        OutlinedButton(onClick = onDismiss) { Text("Cancel") }
+                        Button(onClick = { onConfirm(state.hour, state.minute) }) { Text("OK") }
+                    }
                 }
             }
         }

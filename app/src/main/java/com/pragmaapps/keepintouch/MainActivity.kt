@@ -1,5 +1,7 @@
 package com.pragmaapps.keepintouch
 
+import com.pragmaapps.keepintouch.ui.components.walkthrough.REMINDER_SCREEN_STEPS
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_GO_SETTINGS
 import com.pragmaapps.keepintouch.data.permissions.OptionalPermission
 import com.pragmaapps.keepintouch.data.notification.TrackerOwner
 import com.pragmaapps.keepintouch.data.notification.TrackerReason
@@ -101,6 +103,20 @@ import com.pragmaapps.keepintouch.ui.screens.contactdetail.ContactDetailScreen
 import com.pragmaapps.keepintouch.ui.screens.onboarding.CallScreeningPermissionScreen
 import com.pragmaapps.keepintouch.ui.screens.onboarding.MissingPermissionsScreen
 import com.pragmaapps.keepintouch.ui.screens.onboarding.OnboardingScreen
+import com.pragmaapps.keepintouch.ui.components.walkthrough.WalkthroughEnd
+import com.pragmaapps.keepintouch.ui.components.walkthrough.WalkthroughHost
+import com.pragmaapps.keepintouch.ui.components.walkthrough.WalkthroughOverlay
+import com.pragmaapps.keepintouch.ui.components.walkthrough.WalkthroughState
+import com.pragmaapps.keepintouch.ui.components.walkthrough.defaultWalkthroughSteps
+import com.pragmaapps.keepintouch.ui.components.walkthrough.walkthroughTarget
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
+import com.pragmaapps.keepintouch.ui.components.walkthrough.EVENT_SCHEDULE_CREATED
+import com.pragmaapps.keepintouch.ui.components.walkthrough.EVENT_SHEET_OPENED
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_PICK_CONTACT
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_TAB_PREFIX
+import com.pragmaapps.keepintouch.ui.components.walkthrough.routeEvent
+import androidx.compose.runtime.collectAsState
 import com.pragmaapps.keepintouch.ui.screens.people.PeopleScreen
 import com.pragmaapps.keepintouch.ui.screens.reminders.RemindersScreen
 import com.pragmaapps.keepintouch.ui.screens.schedule.ScheduleSheet
@@ -165,6 +181,7 @@ class MainActivity : ComponentActivity() {
             KeepInTouchTheme {
                 KeepInTouchRoot(
                     startAtOnboarding = !onboardingDone,
+                    onboardingPreferences = onboardingPreferences,
                     onCallScreeningClosed = { source, granted ->
                         AppAnalytics.logCallScreeningOffer(source, granted)
                         Breadcrumbs.log(Breadcrumb.CALL_SCREENING_RESULT, "source" to source, "granted" to granted)
@@ -196,6 +213,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun KeepInTouchRoot(
     startAtOnboarding: Boolean,
+    onboardingPreferences: OnboardingPreferences,
     onCallScreeningClosed: (source: CallScreeningSource, granted: Boolean) -> Unit
 ) {
     val navController = rememberNavController()
@@ -208,6 +226,50 @@ private fun KeepInTouchRoot(
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
+
+    // First-run feature tour. Skipping counts as done; Settings > Replay app tour resets it.
+    val walkthroughCompleted by onboardingPreferences.walkthroughCompleted.collectAsState()
+    val walkthrough = remember {
+        WalkthroughState(
+            defaultWalkthroughSteps(
+                Destination.Today.route, Destination.People.route, Destination.Settings.route, ROUTE_REMINDERS,
+                currentRoute = { navController.currentDestination?.route }
+            )
+        ) { end ->
+            onboardingPreferences.markWalkthroughCompleted()
+            Breadcrumbs.log(
+                if (end == WalkthroughEnd.FINISHED) Breadcrumb.WALKTHROUGH_FINISHED else Breadcrumb.WALKTHROUGH_SKIPPED
+            )
+        }
+    }
+    val onTab = Destination.bottomBarDestinations.any { it.route == currentRoute }
+    val permissionScreenUp = MissingPermissionsGate.showing || MissingPermissionsGate.showingCallScreening
+    LaunchedEffect(walkthroughCompleted, onTab, permissionScreenUp) {
+        if (!walkthroughCompleted && onTab && !permissionScreenUp && !walkthrough.active) {
+            Breadcrumbs.log(Breadcrumb.WALKTHROUGH_STARTED)
+            walkthrough.start()
+        }
+    }
+    // Closing the schedule sheet mid-tour (without creating) drops back to "pick a contact". The short
+    // wait lets a successful create advance the tour first, so it's never mistaken for a dismissal.
+    val sheetClosed = scheduleSheetArgs == null
+    LaunchedEffect(walkthrough.current?.id, sheetClosed) {
+        if (walkthrough.current?.inSheet == true && sheetClosed) {
+            delay(500)
+            if (walkthrough.current?.inSheet == true && scheduleSheetArgs == null) walkthrough.jumpTo(STEP_PICK_CONTACT)
+        }
+    }
+    // Leaving Reminders mid-tour (e.g. the reset to Today on return) goes back to "tap Settings".
+    LaunchedEffect(currentRoute) {
+        if (currentRoute != null && currentRoute != ROUTE_REMINDERS && walkthrough.current?.id in REMINDER_SCREEN_STEPS) {
+            walkthrough.jumpTo(STEP_GO_SETTINGS)
+        }
+    }
+    // Tab taps are the user's own; tell the tour which screen they landed on.
+    LaunchedEffect(currentRoute, walkthrough.current?.id) {
+        currentRoute?.let { walkthrough.notify(routeEvent(it)) }
+    }
+
     // Reminders is reached from Settings but, unlike the other pushed detail screens (Confirm,
     // Contact Detail), keeps the tab bar visible - it's frequently revisited
     // alongside the main tabs rather than a one-off drill-down.
@@ -252,6 +314,7 @@ private fun KeepInTouchRoot(
         onDispose { ProcessLifecycleOwner.get().lifecycle.removeObserver(observer) }
     }
 
+    WalkthroughHost(walkthrough) {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
@@ -311,7 +374,11 @@ private fun KeepInTouchRoot(
                     popExitTransition = { Transitions.tabExit() }
                 ) {
                     PeopleScreen(
-                        onScheduleContact = { lookupKey -> scheduleSheetArgs = ScheduleSheetArgs.ForNewContact(lookupKey) },
+                        onScheduleContact = { lookupKey ->
+                            scheduleSheetArgs = ScheduleSheetArgs.ForNewContact(lookupKey)
+                            walkthrough.focusKey = lookupKey
+                            walkthrough.notify(EVENT_SHEET_OPENED)
+                        },
                         onOpenContact = { lookupKey -> navController.navigate(contactDetailRoute(lookupKey)) },
                         resetToScheduledSignal = peopleResetSignal
                     )
@@ -324,6 +391,7 @@ private fun KeepInTouchRoot(
                     popExitTransition = { Transitions.tabExit() }
                 ) {
                     SettingsScreen(
+                        onReplayTour = { onboardingPreferences.resetWalkthrough() },
                         onOpenReminders = { navController.navigate(ROUTE_REMINDERS) },
                         onOpenDebug = { navController.navigate(DebugTools.ROUTE_DEBUG) }
                     )
@@ -368,21 +436,26 @@ private fun KeepInTouchRoot(
             }
         }
     }
+    }
 
-    scheduleSheetArgs?.let { args ->
-        ScheduleSheet(
-            args = args,
-            sheetState = sheetState,
-            onDismiss = { scheduleSheetArgs = null },
-            onScheduleCreated = {
-                peopleResetSignal++
-                navController.navigate(Destination.People.route) {
-                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                    launchSingleTop = true
-                    restoreState = true
+    // Inside the tour host too: the sheet is its own window, and its tour overlay finds the tour through this.
+    WalkthroughHost(walkthrough) {
+        scheduleSheetArgs?.let { args ->
+            ScheduleSheet(
+                args = args,
+                sheetState = sheetState,
+                onDismiss = { scheduleSheetArgs = null },
+                onScheduleCreated = {
+                    peopleResetSignal++
+                    walkthrough.notify(EVENT_SCHEDULE_CREATED)
+                    navController.navigate(Destination.People.route) {
+                        popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 
     // Over the app rather than a nav route, so it also shows when Android restores a saved back
@@ -427,6 +500,9 @@ private fun KeepInTouchRoot(
             }
         }
     }
+
+    // Topmost, above the permission screens too (the tour only starts once none is showing).
+    WalkthroughOverlay(walkthrough)
 }
 
 private val BottomNavMotion = tween<androidx.compose.ui.unit.Dp>(durationMillis = 260, easing = FastOutSlowInEasing)
@@ -493,7 +569,7 @@ private fun AppBottomBar(navController: NavHostController) {
                         BottomNavItem(
                             destination = destination,
                             selected = index == selectedIndex,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).walkthroughTarget(TARGET_TAB_PREFIX + destination.route),
                             onClick = {
                                 navController.navigate(destination.route) {
                                     popUpTo(navController.graph.findStartDestination().id) { saveState = true }

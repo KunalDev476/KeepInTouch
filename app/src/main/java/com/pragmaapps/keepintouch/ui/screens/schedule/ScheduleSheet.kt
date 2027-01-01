@@ -34,6 +34,20 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
+import com.pragmaapps.keepintouch.ui.components.walkthrough.WalkthroughScrimColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.layout
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.animation.animateColorAsState
+import com.pragmaapps.keepintouch.ui.components.walkthrough.LocalWalkthroughState
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_SHEET_CREATE
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_SHEET_RECURRENCE
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_SHEET_DUE
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_SHEET_NOTES
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_SHEET_TIME
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_SHEET_TITLE
+import com.pragmaapps.keepintouch.ui.components.walkthrough.WalkthroughOverlay
+import com.pragmaapps.keepintouch.ui.components.walkthrough.walkthroughTarget
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DatePicker
@@ -109,6 +123,7 @@ fun ScheduleSheet(
     LaunchedEffect(args) { viewModel.load(args) }
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val tour = LocalWalkthroughState.current
 
     fun notificationsGranted() =
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -168,10 +183,19 @@ fun ScheduleSheet(
         }
     }
 
+    // While a tour step is drawn inside the sheet, the area above it gets the same dim as the
+    // overlay inside it, so the whole screen reads as one scrim instead of two shades.
+    val scrim by animateColorAsState(
+        if (tour?.current?.inSheet == true) WalkthroughScrimColor else BottomSheetDefaults.ScrimColor,
+        tween(300), label = "sheetScrim"
+    )
     ModalBottomSheet(
         onDismissRequest = { viewModel.reset(); onDismiss() },
-        sheetState = sheetState
+        sheetState = sheetState,
+        scrimColor = scrim
     ) {
+        // The sheet is its own window, so the tour draws its own overlay in here for the sheet steps.
+        Box {
         Column(
             Modifier.fillMaxWidth()
                 .padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.lg)
@@ -190,7 +214,11 @@ fun ScheduleSheet(
                     onCancel = viewModel::dismissNameCollision
                 )
                 else -> {
-                    Text(if (uiState.isEditMode) "Edit schedule" else "New schedule", style = MaterialTheme.typography.headlineSmall)
+                    Text(
+                        if (uiState.isEditMode) "Edit schedule" else "New schedule",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.walkthroughTarget(TARGET_SHEET_TITLE)
+                    )
 
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -272,6 +300,7 @@ fun ScheduleSheet(
                         }
                     }
 
+                    Box(Modifier.walkthroughTarget(TARGET_SHEET_RECURRENCE)) {
                     DropdownSelector(
                         label = "* Recurrence",
                         selected = uiState.recurrence,
@@ -279,14 +308,17 @@ fun ScheduleSheet(
                         optionLabel = { it.label() },
                         onSelect = viewModel::onRecurrenceChange
                     )
+                    }
 
                     // Next due only ever needs as much width as its date label - giving it that
                     // instead of an equal half leaves Call time (which can grow to a full
                     // "6:00 AM - 8:00 PM" range) the rest of the row to expand into on its own left
                     // edge, so growing never pushes its delete button past the screen.
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                        DueDatePicker(nextDueDate = uiState.nextDueDate, onPick = viewModel::onDueDateChange)
-                        Box(Modifier.weight(1f)) {
+                        Box(Modifier.walkthroughTarget(TARGET_SHEET_DUE)) {
+                            DueDatePicker(nextDueDate = uiState.nextDueDate, onPick = viewModel::onDueDateChange)
+                        }
+                        Box(Modifier.weight(1f).walkthroughTarget(TARGET_SHEET_TIME)) {
                             CallTimePicker(
                                 startMinutes = uiState.preferredTimeMinutes,
                                 endMinutes = uiState.comfortableTimeEndMinutes,
@@ -313,7 +345,7 @@ fun ScheduleSheet(
                         }
                     }
 
-                    Column {
+                    Column(Modifier.walkthroughTarget(TARGET_SHEET_NOTES)) {
                         Text("Notes", style = MaterialTheme.typography.titleSmall)
                         OutlinedTextField(
                             value = uiState.note,
@@ -329,12 +361,25 @@ fun ScheduleSheet(
 
                     Button(
                         onClick = viewModel::save,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.md)
+                        modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.md).walkthroughTarget(TARGET_SHEET_CREATE)
                     ) {
                         Text(if (uiState.isEditMode) "Save changes" else "Create schedule")
                     }
                 }
             }
+        }
+        tour?.let {
+            // Reaches up over the sheet's drag handle (about 48dp) so no undimmed strip is left.
+            val handle = with(LocalDensity.current) { 48.dp.roundToPx() }
+            WalkthroughOverlay(
+                it,
+                Modifier.matchParentSize().layout { measurable, c ->
+                    val p = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(c.maxWidth, c.maxHeight + handle))
+                    layout(c.maxWidth, c.maxHeight) { p.place(0, -handle) }
+                },
+                inSheet = true
+            )
+        }
         }
     }
 }

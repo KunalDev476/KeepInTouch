@@ -49,6 +49,9 @@ enum class Breadcrumb(val key: String) {
     MISSING_PERMISSIONS_SHOWN("missing_permissions_shown"),
     PERMISSION_RESULT("permission_result"),
     ONBOARDING_COMPLETED("onboarding_completed"),
+    WALKTHROUGH_STARTED("walkthrough_started"),
+    WALKTHROUGH_FINISHED("walkthrough_finished"),
+    WALKTHROUGH_SKIPPED("walkthrough_skipped"),
     CALL_SCREENING_OFFERED("call_screening_offered"),
     CALL_SCREENING_RESULT("call_screening_result"),
 

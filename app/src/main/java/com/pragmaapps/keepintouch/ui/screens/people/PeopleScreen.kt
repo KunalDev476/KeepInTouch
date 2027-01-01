@@ -68,6 +68,14 @@ import com.pragmaapps.keepintouch.ui.components.label
 import com.pragmaapps.keepintouch.ui.components.verticalScrollbar
 import com.pragmaapps.keepintouch.ui.navigation.LocalBottomBarInset
 import com.pragmaapps.keepintouch.ui.theme.Spacing
+import com.pragmaapps.keepintouch.ui.components.walkthrough.LocalWalkthroughState
+import com.pragmaapps.keepintouch.ui.components.walkthrough.EVENT_SEGMENT_ALL
+import com.pragmaapps.keepintouch.ui.components.walkthrough.NoContactStep
+import com.pragmaapps.keepintouch.ui.components.walkthrough.STEP_PICK_CONTACT
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_CREATED_SCHEDULE
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_CONTACT_LIST
+import com.pragmaapps.keepintouch.ui.components.walkthrough.TARGET_PEOPLE_SEGMENTS
+import com.pragmaapps.keepintouch.ui.components.walkthrough.walkthroughTarget
 import com.pragmaapps.keepintouch.ui.theme.extendedColors
 
 @Composable
@@ -142,7 +150,7 @@ fun PeopleScreen(
                     onSelect = { index ->
                         viewModel.onSegmentChange(if (index == 0) PeopleSegment.ALL else PeopleSegment.SCHEDULED)
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().walkthroughTarget(TARGET_PEOPLE_SEGMENTS)
                 )
             }
 
@@ -165,6 +173,26 @@ fun PeopleScreen(
                 when (uiState.segment) {
                     PeopleSegment.SCHEDULED -> if (scheduledListState.firstVisibleItemIndex != 0) scheduledListState.scrollToItem(0)
                     PeopleSegment.ALL -> if (allContactsListState.firstVisibleItemIndex != 0) allContactsListState.scrollToItem(0)
+                }
+            }
+
+            // Tour: the user switching to "All contacts" themselves is what that step waits for.
+            val tour = LocalWalkthroughState.current
+            LaunchedEffect(tour?.current?.id, uiState.segment) {
+                if (uiState.segment == PeopleSegment.ALL) tour?.notify(EVENT_SEGMENT_ALL)
+            }
+
+            // Tour step "pick a contact": if there's genuinely nobody to practise on (contacts access
+            // missing, or every contact already scheduled) end the hands-on part - but only after giving
+            // a fresh install's contact sync a few seconds, so a slow load is never mistaken for "no contacts".
+            val firstFree = uiState.allContactRows.indexOfFirst { it.schedule == null }
+            LaunchedEffect(tour?.current?.id, uiState.isLoading, uiState.segment, firstFree) {
+                if (tour?.current?.id != STEP_PICK_CONTACT || uiState.isLoading) return@LaunchedEffect
+                if (firstFree >= 0) {
+                    // Someone is available to pick: nothing to do, the user scrolls and chooses.
+                } else {
+                    kotlinx.coroutines.delay(4000)
+                    tour.replaceFrom(STEP_PICK_CONTACT, listOf(NoContactStep))
                 }
             }
 
@@ -267,9 +295,12 @@ private fun ScheduledList(
         contentPadding = PaddingValues(bottom = Spacing.xxl + LocalBottomBarInset.current)
     ) {
         items(rows, key = { it.schedule.id }) { row ->
+            val tourKey = LocalWalkthroughState.current?.focusKey
             Column(Modifier.animateItem()) {
                 ListItem(
-                    modifier = Modifier.clickable { onRowClick(row) },
+                    modifier = Modifier
+                        .then(if (row.schedule.contactLookupKey == tourKey) Modifier.walkthroughTarget(TARGET_CREATED_SCHEDULE) else Modifier)
+                        .clickable { onRowClick(row) },
                     leadingContent = {
                         AvatarWithWhatsAppBadge(
                             displayName = row.schedule.displayNameSnapshot,
@@ -362,17 +393,22 @@ private fun AllContactsList(
         )
         return
     }
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize().verticalScrollbar(listState),
-        contentPadding = PaddingValues(bottom = Spacing.xxl + LocalBottomBarInset.current)
-    ) {
-        items(rows, key = { it.contact.lookupKey }) { row ->
-            Column(Modifier.animateItem()) {
-                AllContactRowItem(row, onScheduleContact, onOpenContact)
-                HorizontalDivider()
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().verticalScrollbar(listState),
+            contentPadding = PaddingValues(bottom = Spacing.xxl + LocalBottomBarInset.current)
+        ) {
+            items(rows, key = { it.contact.lookupKey }) { row ->
+                Column(Modifier.animateItem()) {
+                    AllContactRowItem(row, onScheduleContact, onOpenContact)
+                    HorizontalDivider()
+                }
             }
         }
+        // Invisible marker the tour highlights: the visible list, stopping above the floating tab bar
+        // so the tabs stay blocked while the user scrolls and picks.
+        Box(Modifier.fillMaxSize().padding(bottom = LocalBottomBarInset.current).walkthroughTarget(TARGET_CONTACT_LIST))
     }
 }
 
@@ -380,12 +416,13 @@ private fun AllContactsList(
 private fun AllContactRowItem(
     row: AllContactRow,
     onScheduleContact: (String) -> Unit,
-    onOpenContact: (String) -> Unit
+    onOpenContact: (String) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val contact = row.contact
     val dimmed = !contact.hasWhatsApp
     ListItem(
-        modifier = Modifier.clickable {
+        modifier = modifier.clickable {
             if (row.schedule != null) onOpenContact(contact.lookupKey) else onScheduleContact(contact.lookupKey)
         },
         leadingContent = {
